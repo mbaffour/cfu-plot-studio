@@ -1022,7 +1022,7 @@ sniff_file_kind <- function(path) {
 # The header row among the first lines of a sheet, given each line's cells.
 # A title or a blank line has at most one filled cell, so the header is the
 # first line with two or more -- unless that line is itself a title with a
-# comma in it ("gp75 complementation, WT and R" splits into two cells). It is
+# comma in it ("Plate counts, runs 3 and 4" splits into two cells). It is
 # passed over when the next filled line looks like the real header (two or more
 # cells, none of them a number, with numbers somewhere under it) AND either a
 # blank line separates the two or the line has fewer filled cells than the

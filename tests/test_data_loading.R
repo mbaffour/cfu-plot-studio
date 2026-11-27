@@ -343,19 +343,19 @@ title_case <- function(...) {
 }
 long_rows <- c("Strain,Phage,Time,Rep,CFU", "MG1655,none,0,1,1.2E+08", "MG1655,none,0,2,1.4E+08",
                "MG1655,WT,0,1,3.5E+05", "MG1655,WT,0,2,4.1E+05")
-x <- title_case("gp75 complementation, WT and R", "", long_rows)
+x <- title_case("Plate counts, runs 3 and 4", "", long_rows)
 ok("a title with an unquoted comma, a blank line, then the table: the title is skipped",
    identical(x$skip, 2L) && identical(x$names, c("Strain", "Phage", "Time", "Rep", "CFU")) && x$n == 4,
    paste(x$skip, paste(x$names, collapse = "|")))
-x <- title_case("\"gp75 complementation, WT and R\"", "", long_rows)
+x <- title_case("\"Plate counts, runs 3 and 4\"", "", long_rows)
 ok("the same with the title quoted",
    identical(x$skip, 2L) && identical(x$names, c("Strain", "Phage", "Time", "Rep", "CFU")) && x$n == 4,
    paste(x$skip, paste(x$names, collapse = "|")))
-x <- title_case("gp75 complementation, WT and R", long_rows)
+x <- title_case("Plate counts, runs 3 and 4", long_rows)
 ok("a comma title straight above a wider table (no blank line) is skipped: it has fewer cells than the rows",
    identical(x$skip, 1L) && identical(x$names, c("Strain", "Phage", "Time", "Rep", "CFU")) && x$n == 4,
    paste(x$skip, paste(x$names, collapse = "|")))
-x <- title_case("gp75 complementation, WT and R", "", "Sample,CFU", "MG1655,1.2E+08", "MG1655,1.4E+08", "gp75,3.5E+05")
+x <- title_case("Plate counts, runs 3 and 4", "", "Sample,CFU", "MG1655,1.2E+08", "MG1655,1.4E+08", "gp75,3.5E+05")
 ok("a two-cell title above a two-column table, separated by a blank line, is skipped",
    identical(x$skip, 2L) && identical(x$names, c("Sample", "CFU")) && x$n == 3, paste(x$skip, paste(x$names, collapse = "|")))
 x <- title_case("Counted 26 Nov, plate set B", "second line, also with a comma", "", long_rows)
@@ -442,8 +442,8 @@ if (have_xl && have_writexl) {
   # A title spread over two cells, a blank row, then the table.
   f_xl_title <- file.path(work, "two_cell_title.xlsx")
   writexl::write_xlsx(list(
-    Counts = data.frame(V1 = c("gp75 complementation", NA, "Strain", "MG1655", "MG1655", "gp75"),
-                        V2 = c("WT and R", NA, "CFU", "120000000", "140000000", "350000"), stringsAsFactors = FALSE),
+    Counts = data.frame(V1 = c("Plate counts", NA, "Strain", "MG1655", "MG1655", "gp75"),
+                        V2 = c("runs 3 and 4", NA, "CFU", "120000000", "140000000", "350000"), stringsAsFactors = FALSE),
     Plain = data.frame(V1 = c("Sample", "MG1655", "gp75"), V2 = c("CFU", "120000000", "350000"), stringsAsFactors = FALSE),
     Offset = data.frame(V1 = c(NA, NA, "Sample", "MG1655", "gp75"), V2 = c(NA, NA, "CFU", "120000000", "350000"), stringsAsFactors = FALSE)
   ), f_xl_title, col_names = FALSE)

@@ -6,3 +6,7 @@
 *.R    text eol=lf
 *.md   text eol=lf
 *.csv  text eol=lf
+
+# Test fixtures are kept byte for byte: one is a CRLF file with a byte-order
+# mark, exactly as Excel writes it, and that is what the test is for.
+tests/fixtures/* -text

@@ -41,8 +41,10 @@ REQUIRED <- c(
   "shiny", "ggplot2", "dplyr", "readr", "tibble", "tidyr", "scales",
   "emmeans", "broom", "DT", "colourpicker", "jsonlite", "zip"
 )
-# Export formats that degrade gracefully: the app hides or falls back on these.
+# Features that degrade gracefully: the app hides them, falls back, or says in
+# one sentence what is missing.
 OPTIONAL <- c(
+  readxl    = "reading Excel workbooks (.xlsx, .xls)",
   officer   = "PowerPoint export",
   rvg       = "editable vector art in PowerPoint",
   gganimate = "animated GIF export",
@@ -80,7 +82,7 @@ if (length(missing_required) > 0) {
 
 missing_optional <- names(OPTIONAL)[!vapply(names(OPTIONAL), have, logical(1))]
 if (length(missing_optional) > 0) {
-  message("Optional packages not installed, so these exports are unavailable:")
+  message("Optional packages not installed, so these features are unavailable:")
   for (p in missing_optional) message("  ", p, "  -> ", OPTIONAL[[p]])
   message('Install them any time with: install.packages(c("',
           paste(missing_optional, collapse = '", "'), '"))')

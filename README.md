@@ -1,6 +1,6 @@
 # CFU Plot Studio
 
-**Version 0.4.0.** Statistics from 0.1.x are *not* comparable with 0.2.0 and later — see
+**Version 0.4.1.** Statistics from 0.1.x are *not* comparable with 0.2.0 and later — see
 `CHANGELOG.md` and `AUDIT-2026-09.md` before re-using an older number.
 
 CFU Plot Studio is an R Shiny app for turning replicate-level colony forming unit data into publication-focused bar plots, summary tables, QC checks, and statistics.
@@ -9,8 +9,10 @@ The app is designed for microbiology lab workflows where data are usually collec
 
 ## What It Does
 
-- Imports replicate-level CSV files without requiring a fixed column order.
-- Maps sample/vector, treatment/dose/condition, timepoint, replicate, and CFU columns inside the app.
+- Imports CSV, TSV and Excel files as they are kept: long or wide, with or without title
+  rows above the header, without requiring a fixed column order.
+- Maps sample/vector, treatment/dose/condition, timepoint, replicate, and CFU columns inside the app;
+  only the sample and CFU columns are required.
 - Plots CFU summaries as bar plots or point plots with SD, SEM, 95% CI, IQR, or min-max variation intervals.
 - Shows individual replicate points on top of bars.
 - Draws the figure preview at the exact export geometry, so the font sizes on screen are the font sizes in the exported file.
@@ -27,21 +29,84 @@ The app is designed for microbiology lab workflows where data are usually collec
 - Exports an analysis manifest and a reproducible R script for the current figure.
 - Includes a Figure QA checklist for publication-readiness checks.
 
-## Data Format
+## What Your File Can Look Like
 
-Your CSV should contain one row per replicate measurement. Column names can vary because the app lets you map them.
+Upload a `.csv`, `.tsv`, `.txt`, `.xlsx` or `.xls`. The app reads the table the way it
+is kept and says what it did in a banner under the file picker (and above the figure).
+**Table layout** is on *Detect automatically*; set it by hand if the app reads a table
+the wrong way. A new file always starts from automatic detection again. Detection reads
+the headers and leans towards long: a header naming the measurement (`CFU`, `count`,
+`colonies`, `titre`) means long, and a table it cannot place stays long and asks which
+column is which.
 
-Required information:
+**1. Long: one row per plate.** Column names and order do not matter; the app maps them.
 
-| Field | Example |
-| --- | --- |
-| Sample/vector | `Control strain`, `Test strain` |
-| Treatment/dose/condition | `Baseline`, `Treatment A`, `Treatment B` |
-| Timepoint | `Early`, `Late` |
-| Replicate | `1`, `2`, `3` |
-| CFU | `1200000` |
+| Strain | Phage | Time (min) | Rep | CFU/mL |
+| --- | --- | --- | --- | --- |
+| MG1655 | none | 0 | 1 | 1.2E+08 |
+| MG1655 | none | 0 | 2 | 1.4E+08 |
 
-The included `dummy_cfu_example.csv` is synthetic example data and can be downloaded from the app as a template.
+Only the **sample** and the **CFU** column are required. Treatment, time and replicate
+each have a *(none in this file)* choice, and that is what the app picks when no header
+looks like one — a file of just `Sample, CFU` loads:
+
+- no treatment column: the samples are compared directly;
+- no time column: one unlabelled timepoint, with no facet strip;
+- no replicate column: each row is its own replicate within its sample, treatment and
+  time, counted as *technical replicates only* because the file does not say what a row
+  is. Paired survival is not offered without a replicate column (or without a time
+  column): pairing rows by their order in the file would invent the pairs.
+
+**2. Wide, samples in columns, replicates as repeated column names.**
+
+| Time (min) | MG1655 | MG1655 | MG1655 | MG1655 + gp75 | MG1655 + gp75 | MG1655 + gp75 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1.2E+08 | 1.4E+08 | 1.1E+08 | 1.3E+08 | 1.5E+08 | 1.2E+08 |
+| 60 | 4.1E+08 | 4.4E+08 | 3.9E+08 | 3.5E+05 | 4.1E+05 | 2.9E+05 |
+
+**3. Wide, samples in columns, replicates as stacked blocks of rows.** The first column
+restarts for each replicate; with no first column at all, every row is a replicate.
+
+| Time | EV | gp75 | gp75 + CCCP |
+| --- | --- | --- | --- |
+| 0 | 1.2E+08 | 1.3E+08 | 1.1E+08 |
+| 60 | 4.1E+08 | 3.5E+05 | 9.5E+07 |
+| 0 | 1.4E+08 | 1.5E+08 | 1.2E+08 |
+| 60 | 4.4E+08 | 4.1E+05 | 8.1E+07 |
+
+**4. Wide, replicates in columns.** Rows are samples.
+
+| Strain | Rep 1 | Rep 2 | Rep 3 |
+| --- | --- | --- | --- |
+| MG1655 | 1.2E+08 | 1.4E+08 | 1.1E+08 |
+| MG1655 + gp75 | 3.5E+05 | 4.1E+05 | 2.9E+05 |
+
+A wide table is reshaped to the long one before the column menus, which then show the
+reshaped columns (`Sample`, `Replicate`, `CFU`, and any leading column the table had)
+already assigned. A leading column is kept as the time when its header looks like time,
+otherwise as the treatment. Blank cells are plates that were not counted, never zeros.
+With time in a column and no treatment, choosing that column as the *Treatment* instead
+puts time on the x axis with the samples side by side.
+
+Also read as kept:
+
+- **Title rows above the header** (a title line, a blank line, then the header) are
+  skipped, and the banner says how many. A title with a comma in it is recognised too,
+  when a blank line separates it from the table or it has fewer cells than the rows below.
+- **Excel workbooks** are read with the optional `readxl` package: the first sheet by
+  default, with a **Sheet** menu when there is more than one. Without `readxl`, or when an
+  Excel file arrives under a `.csv` name, the app says so in one sentence.
+- **A file that is not a CFU table** says which columns were found, what is needed and
+  which role could not be assigned; a CFU column with no positive numbers is named, with
+  one of its cells.
+
+How the file was read (layout, sheet, lines skipped, roles with no column) is written
+into `analysis_manifest.json`, the bundle's `README.txt` and the header of
+`recreate_figure.R`. Table layout and sheet describe the data, so they are not part of
+a plot preset or the paper style.
+
+The included `dummy_cfu_example.csv` is synthetic example data in the long layout and can
+be downloaded from the app as a template.
 
 ### Biological versus technical replicates
 
@@ -120,11 +185,12 @@ install.packages(c(
 ))
 ```
 
-Optional export packages. Each one only affects the export format named, and the app
-reports which are absent at startup:
+Optional packages. Each one only affects the feature named, and the app reports which
+are absent at startup:
 
 ```r
 install.packages(c(
+  "readxl",     # reading Excel workbooks (.xlsx, .xls)
   "officer",    # PowerPoint export
   "rvg",        # editable vector art inside PowerPoint
   "gganimate",  # animated GIF export
@@ -518,6 +584,7 @@ Rscript tests/test_column_matching.R
 Rscript tests/test_end_to_end.R            # optionally: ... path/to/your.csv
 Rscript tests/test_legend_key.R
 Rscript tests/test_paper_style.R
+Rscript tests/test_data_loading.R
 ```
 
 `test_end_to_end.R` drives the real Shiny server with a real uploaded CSV, so it covers
@@ -542,6 +609,16 @@ names across CSVs and through presets (old numbered presets included), that the 
 reaches every text node, the key and a pinned panel, that the paper style is saved,
 auto-loaded without its figure-specific settings and forgotten, and that the bundled
 `recreate_figure.R` reproduces the palette and the font in a fresh R session.
+
+`test_data_loading.R` loads the files in `tests/fixtures/` — long, wide in each of the
+three shapes above, an Excel workbook, title rows, and a stacked-block sheet with a
+byte-order mark, CRLF line ends and trailing blank cells (synthetic values, written by
+`tests/fixtures/make_od_sheet_stacked_blocks.R`) — and checks the reshaped values
+against the source cells one by one, that n per group is the number of replicates, that
+long files give the data 0.4.0 gave (`git show a84b5a1:app.R`), and that an Excel file
+renders the SVG its CSV renders.
+It drives the server the way the browser does, including a new file arriving while the
+column menus still hold the old file's names, and fails on any raw R error in any output.
 
 Multiple-comparison correction options include:
 
@@ -578,6 +655,7 @@ For manuscript figures, a good starting workflow is:
 - `Run CFU Plot Studio.bat`: double-click launcher for Windows.
 - `run_app.R`: cross-platform launcher (dependency check, free-port selection, browser).
 - `tests/test_column_matching.R`: regression tests for CSV header auto-detection and CSV dialects.
+- `tests/test_data_loading.R`, `tests/fixtures/`: the data-loading suite and the files it loads.
 - `dummy_cfu_example.csv`: synthetic example/template data.
 - `CHANGELOG.md`: release history, including which versions produce comparable statistics.
 - `AUDIT-2026-09.md`: the September 2026 statistical audit and what was done about each finding.

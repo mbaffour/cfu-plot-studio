@@ -15,7 +15,7 @@ demo_file <- "dummy_cfu_example.csv"
 # code that produced it is not reproducible, so this constant is the single
 # source of truth for the UI footer, the manifest, the bundle README and
 # CITATION.cff -- bump all of them together.
-APP_VERSION <- "0.4.0"
+APP_VERSION <- "0.4.1"
 
 # Git SHA of the working tree, when the app is run from a checkout. Absent in a
 # plain download, which is why it is optional rather than part of APP_VERSION.
@@ -222,7 +222,11 @@ format_figure_size <- function(width_in, height_in, dpi) {
   )
 }
 
-guess_column <- function(cols, candidates) {
+# `fallback` is what comes back when no header matches. It used to be the first
+# column, always: a file with no treatment, time or replicate column then had
+# all three silently mapped to its sample column. The mapping menus now pass
+# "no such column" instead (see guess_roles).
+guess_column <- function(cols, candidates, fallback = cols[1]) {
   # Lowercase BEFORE stripping to [a-z0-9], or every capital letter in a header is
   # deleted rather than folded ("CFU" -> "", "Sample" -> "ample").
   norm <- function(x) gsub("[^a-z0-9]+", "", tolower(x))
@@ -240,7 +244,7 @@ guess_column <- function(cols, candidates) {
     if (length(idx) > 0) return(cols[idx[1]])
   }
 
-  cols[1]
+  fallback
 }
 
 format_label <- function(x, unit = "", append_unit = TRUE) {
@@ -495,7 +499,7 @@ extend_colour_registry <- function(registry, names, kind = "samples") {
   if (is.null(reg) || is.null(names(reg))) reg <- setNames(character(0), character(0))
   reg <- setNames(as.character(reg), names(reg))
   for (nm in unique(as.character(names))) {
-    if (is.na(nm) || nm %in% names(reg)) next
+    if (is.na(nm) || !nzchar(nm) || nm %in% names(reg)) next
     pool <- colour_registry_defaults(kind, length(reg) + 1)
     taken <- toupper(reg)
     reg[[nm]] <- pool[!toupper(pool) %in% taken][1]
@@ -583,6 +587,62 @@ lod_rule_label <- function(lod_mode, lod_value, lod_rule) {
          format(as.numeric(lod_value), scientific = FALSE), ")")
 }
 
+# ---------------------------------------------------------------------------
+# Roles a file may not have
+# ---------------------------------------------------------------------------
+# Only the sample and the CFU column are required. A file with no treatment,
+# time or replicate column says so in its mapping (NONE_COLUMN from the menus,
+# or NA), and the role is filled in here, once, for every consumer:
+#   treatment, time  one unlabelled group -- an empty label, so nothing on the
+#                    figure or in a table names a treatment or timepoint the
+#                    file never had;
+#   replicate        each row is its own replicate within its sample x
+#                    treatment x time cell, numbered in file order.
+NONE_COLUMN <- "__none__"
+
+role_is_none <- function(col) {
+  is.null(col) || length(col) != 1 || is.na(col) || !nzchar(col) || identical(col, NONE_COLUMN)
+}
+
+# TRUE for a role that was filled in as "none": one level, and it is empty.
+is_blank_factor <- function(x) {
+  lv <- unique(as.character(x))
+  lv <- lv[!is.na(lv)]
+  length(lv) == 1 && !nzchar(lv)
+}
+
+# The mapped columns as plain vectors, one per role, each as long as the table.
+# A mapping that names a column the table does not have stops here with a
+# sentence, not inside tibble() with a size error.
+mapped_roles <- function(raw, mapping) {
+  n <- nrow(raw)
+  asked <- c(sample = mapping$sample %||% NA_character_, CFU = mapping$cfu %||% NA_character_)
+  optional <- c(treatment = mapping$concentration %||% NA_character_, time = mapping$time %||% NA_character_,
+                replicate = mapping$replicate %||% NA_character_)
+  optional <- optional[!vapply(optional, role_is_none, logical(1))]
+  wanted <- c(asked, optional)
+  absent <- is.na(wanted) | !(wanted %in% names(raw))
+  if (any(absent)) {
+    stop("The ", paste(names(wanted)[absent], collapse = ", "), " column is not in this table (",
+         paste0("'", wanted[absent], "'", collapse = ", "), "). Columns found: ",
+         paste0("'", names(raw), "'", collapse = ", "), ".", call. = FALSE)
+  }
+  pick <- function(col) as.character(raw[[col]])
+  sample <- pick(mapping$sample)
+  concentration <- if (role_is_none(mapping$concentration)) rep("", n) else pick(mapping$concentration)
+  time <- if (role_is_none(mapping$time)) rep("", n) else pick(mapping$time)
+  replicate <- if (role_is_none(mapping$replicate)) {
+    # Numbered over every source row, before any row is dropped, so a missing
+    # plate leaves a gap rather than renumbering the plates after it.
+    as.character(stats::ave(seq_len(n), paste(sample, concentration, time, sep = "\r"), FUN = seq_along))
+  } else pick(mapping$replicate)
+  list(
+    sample = sample, concentration = concentration, time = time, replicate = replicate,
+    cfu_raw = raw[[mapping$cfu]],
+    cfu = suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+  )
+}
+
 prep_cfu_data <- function(raw, mapping, treatment_unit = "", time_unit = "min", append_treatment_unit = TRUE, append_time_unit = TRUE,
                           lod_mode = "exclude", lod_value = LOD_DEFAULT, lod_rule = "lod") {
   names(raw) <- clean_names(names(raw))
@@ -595,13 +655,14 @@ prep_cfu_data <- function(raw, mapping, treatment_unit = "", time_unit = "min", 
   bio_col <- if (is.null(bio_col) || length(bio_col) != 1 || is.na(bio_col) ||
                  !nzchar(bio_col) || !(bio_col %in% names(raw))) NA_character_ else bio_col
 
+  roles <- mapped_roles(raw, mapping)
   out <- tibble(
-    sample = as.character(raw[[mapping$sample]]),
-    concentration_raw = as.character(raw[[mapping$concentration]]),
-    time_raw = as.character(raw[[mapping$time]]),
-    replicate = as.character(raw[[mapping$replicate]]),
+    sample = roles$sample,
+    concentration_raw = roles$concentration,
+    time_raw = roles$time,
+    replicate = roles$replicate,
     bio_replicate = if (is.na(bio_col)) NA_character_ else as.character(raw[[bio_col]]),
-    cfu = suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+    cfu = roles$cfu
   ) %>%
     filter(!is.na(sample), !is.na(concentration_raw), !is.na(time_raw), !is.na(cfu))
 
@@ -779,15 +840,21 @@ qc_summary <- function(dat) {
 }
 
 raw_qc_summary <- function(raw, mapping) {
+  # A role the file has no column for counts zero and says why, rather than
+  # reporting the one invented group as a treatment or a timepoint.
+  no_conc <- role_is_none(mapping$concentration)
+  no_time <- role_is_none(mapping$time)
   tibble(
-    check = c("Rows in source", "Missing CFU values", "Nonpositive CFU values", "Unique samples", "Unique treatments", "Unique timepoints"),
+    check = c("Rows in source", "Missing CFU values", "Nonpositive CFU values", "Unique samples",
+              if (no_conc) "Unique treatments (no treatment column)" else "Unique treatments",
+              if (no_time) "Unique timepoints (no time column)" else "Unique timepoints"),
     value = c(
       nrow(raw),
       sum(is.na(suppressWarnings(as.numeric(raw[[mapping$cfu]])))),
       sum(suppressWarnings(as.numeric(raw[[mapping$cfu]])) <= 0, na.rm = TRUE),
       n_distinct(raw[[mapping$sample]]),
-      n_distinct(raw[[mapping$concentration]]),
-      n_distinct(raw[[mapping$time]])
+      if (no_conc) 0L else n_distinct(raw[[mapping$concentration]]),
+      if (no_time) 0L else n_distinct(raw[[mapping$time]])
     )
   )
 }
@@ -871,21 +938,748 @@ detect_csv_format <- function(path) {
   else "comma"
 }
 
-read_cfu_csv <- function(path, csv_format = "auto") {
+read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "unique") {
   fmt <- if (identical(csv_format, "auto") || is.null(csv_format)) detect_csv_format(path) else csv_format
   raw <- switch(
     fmt,
     # A semicolon-separated file is a decimal-comma file in practice: that is
     # the whole reason the separator was changed.
     "semicolon" = readr::read_delim(
-      path, delim = ";", show_col_types = FALSE, trim_ws = TRUE,
+      path, delim = ";", show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair,
       locale = readr::locale(decimal_mark = ",", grouping_mark = ".")
     ),
-    "tab" = readr::read_delim(path, delim = "\t", show_col_types = FALSE, trim_ws = TRUE),
-    readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE)
+    "tab" = readr::read_delim(path, delim = "\t", show_col_types = FALSE, trim_ws = TRUE,
+                              skip = skip, name_repair = name_repair),
+    readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair)
   )
   attr(raw, "csv_format") <- fmt
   raw
+}
+
+# ---------------------------------------------------------------------------
+# Reading the sheet as it is kept
+# ---------------------------------------------------------------------------
+# The figure code wants a LONG table: one row per plate, with a sample and a
+# CFU column. Bench sheets are often kept WIDE instead (one column per strain,
+# replicate blocks stacked under each other), as an .xlsx, with a title line
+# above the header. The import is a small pipeline of pure steps, each testable
+# on its own:
+#
+#   read_cfu_file()        the file as a typed table, header row found
+#   classify_table_columns() what each column looks like
+#   plan_table_layout()    long, samples in columns, or replicates in columns
+#   reshape_wide_*()       a wide table to the long one, cell for cell
+#   guess_roles()          which column plays which role
+#   import_cfu_file()      all of the above, plus ONE description of what was
+#                          done -- the banner, the manifest, the bundle README
+#                          and recreate_figure.R all read that description.
+#
+# Cells are typed by readr or readxl exactly as before; nothing here re-parses
+# a number, so scientific notation, thousands separators, decimal commas and
+# "TNTC" behave as they always have.
+TABLE_LAYOUTS <- c(
+  "Detect automatically" = "auto",
+  "Long (one row per plate)" = "long",
+  "Wide: samples in columns" = "wide_samples",
+  "Wide: replicates in columns" = "wide_reps"
+)
+
+table_layout_label <- function(layout) {
+  switch(layout %||% "long",
+         long = "long (one row per plate)",
+         wide_samples = "wide, samples in columns",
+         wide_reps = "wide, replicates in columns",
+         layout)
+}
+
+# Header words per role. guess_column() tries them in order, exact match first.
+ROLE_CANDIDATES <- list(
+  sample = c("sample", "strain", "vector", "construct", "plasmid", "genotype", "group"),
+  concentration = c("treatment", "condition", "dose", "concentration", "inducer", "induction", "iptg",
+                    "arabinose", "atc", "phage", "moi", "antibiotic", "drug"),
+  time = c("time", "timepoint", "minutes", "hours"),
+  replicate = c("replicate", "rep", "biorep", "trial"),
+  cfu = c("cfu", "cfuperml", "cfuml", "count", "colonies", "titer", "titre")
+)
+
+quote_names <- function(x) paste0("'", x, "'", collapse = ", ")
+
+count_phrase <- function(n, one, many = paste0(one, "s")) paste(n, if (n == 1) one else many)
+
+# What the first bytes say the file is, whatever it is called. An .xlsx is a
+# zip archive and an .xls an OLE container; read as text, either is garbage.
+sniff_file_kind <- function(path) {
+  if (is.null(path) || !file.exists(path)) return("missing")
+  bytes <- tryCatch(as.integer(readBin(path, "raw", 8)), error = function(e) integer(0))
+  if (length(bytes) == 0) return("empty")
+  starts <- function(sig) length(bytes) >= length(sig) && all(bytes[seq_along(sig)] == sig)
+  if (starts(c(0x50, 0x4B, 0x03, 0x04)) || starts(c(0x50, 0x4B, 0x05, 0x06))) "zip"
+  else if (starts(c(0xD0, 0xCF, 0x11, 0xE0))) "ole"
+  else if (starts(c(0xFF, 0xFE)) || starts(c(0xFE, 0xFF))) "utf16"
+  else "text"
+}
+
+# The header row among the first lines of a sheet, given each line's cells.
+# A title or a blank line has at most one filled cell, so the header is the
+# first line with two or more -- unless that line is itself a title with a
+# comma in it ("gp75 complementation, WT and R" splits into two cells). It is
+# passed over when the next filled line looks like the real header (two or more
+# cells, none of them a number, with numbers somewhere under it) AND either a
+# blank line separates the two or the line has fewer filled cells than the
+# lines below usually do. A header straight above its data is never passed
+# over, so a plain table is read exactly as before.
+find_header_line <- function(rows) {
+  rows <- lapply(rows, function(r) {
+    r <- trimws(as.character(r))
+    r[is.na(r)] <- ""
+    r
+  })
+  filled <- vapply(rows, function(r) sum(nzchar(r)), integer(1))
+  is_number <- function(x) {
+    !is.na(suppressWarnings(as.numeric(gsub(",", "", x, fixed = TRUE)))) |
+      !is.na(suppressWarnings(as.numeric(sub(",", ".", x, fixed = TRUE))))
+  }
+  has_number <- vapply(rows, function(r) any(is_number(r[nzchar(r)])), logical(1))
+  header <- which(filled >= 2)[1]
+  if (is.na(header)) return(1L)
+  repeat {
+    below <- which(filled > 0 & seq_along(rows) > header)
+    if (length(below) < 2) break
+    nxt <- below[1]
+    if (!(filled[nxt] >= 2 && !has_number[nxt] && any(has_number[below[-1]]))) break
+    counts <- table(filled[utils::head(below, 10)])
+    usual <- max(as.integer(names(counts)[counts == max(counts)]))
+    if (!(nxt > header + 1 || filled[header] < usual)) break
+    header <- nxt
+  }
+  as.integer(header)
+}
+
+# Lines above the header row of a delimited file. Returns 0 unless something
+# sits above the header.
+count_title_lines <- function(path, csv_format = "comma", n = 60) {
+  lines <- tryCatch(suppressWarnings(readLines(path, n = n, warn = FALSE, encoding = "UTF-8")),
+                    error = function(e) character(0))
+  if (length(lines) == 0) return(0L)
+  # Bytes that are not valid UTF-8 (a Latin-1 micro sign in a header) must not
+  # stop the count; the reader itself copes with them.
+  lines <- iconv(lines, "UTF-8", "UTF-8", sub = "?")
+  lines[is.na(lines)] <- ""
+  lines[1] <- sub("^\ufeff", "", lines[1])
+  delim <- switch(csv_format %||% "comma", semicolon = ";", tab = "\t", ",")
+  rows <- lapply(lines, function(l) {
+    tryCatch(
+      suppressWarnings(scan(text = l, what = character(), sep = delim, quote = "\"", quiet = TRUE,
+                            na.strings = character(0), strip.white = TRUE)),
+      error = function(e) strsplit(l, delim, fixed = TRUE)[[1]])
+  })
+  header <- find_header_line(rows)
+  # Leading blank lines alone are skipped by the reader anyway.
+  above <- unlist(rows[seq_len(header - 1)])
+  if (header == 1 || !any(nzchar(trimws(above)))) return(0L)
+  as.integer(header - 1)
+}
+
+# readr's own "unique" repair, applied after the layout is known: a wide table
+# needs its repeated column names as written, a long one needs them made unique
+# exactly as readr always made them.
+repair_names_unique <- function(nm) {
+  nm[is.na(nm)] <- ""
+  if (!any(duplicated(nm)) && all(nzchar(nm))) return(nm)
+  suppressMessages(names(tibble::as_tibble(stats::setNames(as.list(seq_along(nm)), nm),
+                                           .name_repair = "unique")))
+}
+
+import_failure <- function(message, info = list()) {
+  list(ok = FALSE, message = message, data = NULL, roles = NULL, info = info)
+}
+
+# Step 1: the file as a typed table. Column names are left exactly as written
+# (repeats and blanks included) for the layout step to look at.
+read_cfu_file <- function(path, name = basename(path), csv_format = "auto", sheet = NULL,
+                          have_readxl = requireNamespace("readxl", quietly = TRUE)) {
+  ext <- tolower(tools::file_ext(name %||% path))
+  kind <- sniff_file_kind(path)
+  info <- list(file = name, source_kind = "csv", csv_format = NA_character_, sheet = NA_character_,
+               sheets = character(0), skipped_lines = 0L)
+  if (identical(kind, "missing")) return(import_failure("The file could not be found.", info))
+  if (identical(kind, "empty")) return(import_failure(paste0("'", name, "' is empty."), info))
+
+  if (ext %in% c("xlsx", "xlsm", "xls")) {
+    info$source_kind <- "excel"
+    if (!isTRUE(have_readxl)) {
+      return(import_failure(paste0(
+        "'", name, "' is an Excel workbook, and reading Excel needs the R package readxl, which is not ",
+        "installed. Install it with install.packages(\"readxl\"), or save the sheet as CSV and upload that."), info))
+    }
+    sheets <- tryCatch(readxl::excel_sheets(path), error = function(e) NULL)
+    if (is.null(sheets) || length(sheets) == 0) {
+      return(import_failure(paste0(
+        "'", name, "' could not be opened as an Excel workbook. Open it in Excel and save it again as ",
+        ".xlsx, or save the sheet as CSV and upload that."), info))
+    }
+    info$sheets <- sheets
+    info$sheet <- if (!is.null(sheet) && length(sheet) == 1 && sheet %in% sheets) sheet else sheets[1]
+    # Two passes, as for text: every cell as text to find the header row, then
+    # readxl's own typed read from that row down.
+    read <- tryCatch({
+      grid <- readxl::read_excel(path, sheet = info$sheet, range = readxl::cell_rows(c(1, NA)),
+                                 col_names = FALSE, col_types = "text", .name_repair = "minimal")
+      cells <- as.matrix(grid)
+      rows <- lapply(seq_len(min(nrow(cells), 60)), function(i) cells[i, ])
+      first <- if (length(rows) == 0) 1L else find_header_line(rows)
+      dat <- readxl::read_excel(path, sheet = info$sheet, range = readxl::cell_rows(c(first, NA)),
+                                .name_repair = "minimal")
+      # Empty rows above the header are not worth a sentence; a title is.
+      above <- unlist(rows[seq_len(first - 1)])
+      titled <- first > 1 && any(!is.na(above) & nzchar(trimws(above)))
+      list(data = dat, skipped = if (titled) as.integer(first - 1) else 0L)
+    }, error = function(e) NULL)
+    if (is.null(read)) {
+      return(import_failure(paste0("Sheet '", info$sheet, "' of '", name, "' could not be read as a table."), info))
+    }
+    info$skipped_lines <- read$skipped
+    dat <- read$data
+    # A sheet's used range can run past its last filled row.
+    if (ncol(dat) > 0 && nrow(dat) > 0) {
+      dat <- dat[rowSums(!is.na(dat)) > 0, , drop = FALSE]
+    }
+  } else {
+    if (kind %in% c("zip", "ole")) {
+      return(import_failure(paste0(
+        "'", name, "' is named as a text file but it is an Excel workbook or a zip archive, not a table of ",
+        "text. Rename it to .xlsx (or .xls) and upload it again, or open it in Excel and save the sheet as CSV."), info))
+    }
+    if (identical(kind, "utf16")) {
+      return(import_failure(paste0(
+        "'", name, "' is saved as UTF-16 text (Excel calls this Unicode Text), which cannot be read here. ",
+        "Save it as CSV UTF-8, or as .xlsx, and upload it again."), info))
+    }
+    fmt <- if (identical(csv_format, "auto") || is.null(csv_format)) detect_csv_format(path) else csv_format
+    info$csv_format <- fmt
+    info$skipped_lines <- count_title_lines(path, fmt)
+    dat <- tryCatch(suppressWarnings(read_cfu_csv(path, fmt, skip = info$skipped_lines, name_repair = "minimal")),
+                    error = function(e) NULL)
+    if (is.null(dat)) {
+      return(import_failure(paste0("'", name, "' could not be read as a delimited text table. ",
+                                   "Check the CSV dialect, or save the sheet again as CSV."), info))
+    }
+  }
+
+  nm <- names(dat)
+  nm[is.na(nm)] <- ""
+  names(dat) <- clean_names(nm)
+  if (ncol(dat) == 0 || nrow(dat) == 0) {
+    return(import_failure(paste0(
+      "'", name, "' has ", if (ncol(dat) == 0) "no columns" else "a header row but no rows of data",
+      if (ncol(dat) > 0) paste0(" (columns found: ", quote_names(names(dat)), ")") else "", "."), info))
+  }
+  list(ok = TRUE, message = NULL, data = dat, info = info)
+}
+
+# A column counts as numbers when at least half of its filled cells are. "TNTC"
+# in a column of counts does not make it text; a column of strain names does.
+column_is_numeric_like <- function(x) {
+  if (is.numeric(x)) return(any(!is.na(x)))
+  if (is.logical(x) || inherits(x, c("Date", "POSIXt"))) return(FALSE)
+  x <- as.character(x)
+  x <- x[!is.na(x) & nzchar(trimws(x))]
+  if (length(x) == 0) return(FALSE)
+  mean(!is.na(suppressWarnings(as.numeric(x)))) >= 0.5
+}
+
+column_is_empty <- function(x) all(is.na(x) | !nzchar(trimws(as.character(x))))
+
+# What a header says its column is, for telling a long table from a wide one.
+# Deliberately stricter than guess_column(): a wide table's headers are sample
+# names, and "MG1655 + ATC" must not be taken for a treatment column because it
+# contains "atc". A header ending in a number ("Rep 1", "Sample 2") names one
+# of a set of value columns, never an id column.
+header_role <- function(h) {
+  x <- gsub("[^a-z0-9]+", "", tolower(h %||% ""))
+  if (is.na(x) || !nzchar(x)) return("")
+  if (grepl("cfu|pfu|coloni|colony|titer|titre|count", x)) return("cfu")
+  if (x %in% c("od600", "a600")) return("aux")
+  if (grepl("[0-9]$", x)) return("")
+  if (grepl("^time", x) || x %in% c("tp", "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours",
+                                    "day", "days", "hpi", "mpi")) return("time")
+  if (grepl("^(bio|biological|tech|technical)?(reps?|replicates?|trials?|block|run)(no|num|number|id)?$", x)) return("replicate")
+  # The word, alone or with a short unit ("Dose (ug/mL)"), or anything that
+  # starts with inducer/induction. Not a prefix match: "Concanavalin A" is a name.
+  if (grepl("^(treatments?|conditions?|doses?|dosage|concentrations?|conc|moi)[a-z]{0,6}$", x) ||
+      grepl("^(inducer|induction)", x)) return("treatment")
+  if (grepl("^(samples?|strains?|vectors?|constructs?|plasmids?|genotypes?|groups?|isolates?|host|species)(name|id)?$", x)) return("sample")
+  if (grepl("^(dilution|volume|vol|od|date|plate|well|notes?|comments?|flag|experiment|id)", x)) return("aux")
+  ""
+}
+
+# A header that is one of a numbered set of replicates: "Rep 1", "R2",
+# "replicate_3", "1" or "CFU 2". Captures the word and the number.
+REP_HEADER_PATTERN <- paste0(
+  "^((?:(?:bio(?:logical)?|tech(?:nical)?)[ ._-]*)?",
+  "(?:(?:replicates?|reps?|r|trials?|expt?|experiment|run|plate|cfu(?:[ /]*m?l)?|counts?)[ ._#-]*)?)",
+  "#?(\\d+|[a-z])$")
+
+# A numbered set: every header is the same word with a different number
+# ("Rep 1, Rep 2, Rep 3"; "1, 2, 3"), which "R1, T4" or "EV, gp75" are not.
+is_rep_family <- function(headers) {
+  if (length(headers) < 2) return(FALSE)
+  x <- tolower(trimws(headers))
+  m <- regmatches(x, regexec(REP_HEADER_PATTERN, x, perl = TRUE))
+  if (!all(lengths(m) == 3)) return(FALSE)
+  stem <- gsub("[^a-z]", "", vapply(m, `[`, character(1), 2))
+  idx <- vapply(m, `[`, character(1), 3)
+  length(unique(stem)) == 1 && !any(duplicated(idx))
+}
+
+# "MG1655 rep 2" -> "MG1655". Only an explicit rep/replicate suffix is removed:
+# "T4 r1" or "gp75" are names, not replicate 1 of "T4" or replicate 75 of "gp".
+sample_header_base <- function(h) {
+  trimws(sub("[ ._-]+(?:bio[ ._-]*)?(?:rep|replicate)[ ._-]*\\d+$", "", trimws(h), ignore.case = TRUE, perl = TRUE))
+}
+
+# Step 2: one row per column -- is it empty, is it numbers, what its header says.
+classify_table_columns <- function(df) {
+  nm <- names(df)
+  nm[is.na(nm)] <- ""
+  out <- data.frame(
+    pos = seq_along(nm),
+    name = nm,
+    empty = vapply(df, column_is_empty, logical(1), USE.NAMES = FALSE),
+    numeric = vapply(df, column_is_numeric_like, logical(1), USE.NAMES = FALSE),
+    role = vapply(nm, header_role, character(1), USE.NAMES = FALSE),
+    stringsAsFactors = FALSE
+  )
+  # A first column with no header, beside named columns, is the row labels of
+  # a wide table (times or doses down the side), never a sample of its own --
+  # unless it just counts the rows (what write.csv() adds), which labels nothing.
+  if (nrow(out) > 1 && !nzchar(out$name[1]) && !out$empty[1] && any(nzchar(out$name[-1]))) {
+    first <- suppressWarnings(as.numeric(df[[1]]))
+    if (!anyNA(first) && identical(first, as.numeric(seq_along(first)))) out$empty[1] <- TRUE
+    else out$role[1] <- "rowlabel"
+  }
+  out
+}
+
+# Step 3: the layout, and which columns are values and which identify a row.
+# The automatic rule is a heuristic on the headers and it leans towards LONG:
+# a header naming the measurement (CFU, count, colonies, titre) means long, and
+# so does a column of sample names beside value columns that are not a numbered
+# set, or a text column whose header says nothing. Wide is chosen only when the
+# numeric columns can only be samples or replicates; a table it cannot place
+# stays long and asks for the missing role, with Table layout as the way out.
+plan_table_layout <- function(df, layout = "auto") {
+  cls <- classify_table_columns(df)
+  live <- cls[!cls$empty, , drop = FALSE]
+  id_roles <- c("treatment", "time", "replicate", "aux", "rowlabel")
+  is_id <- !live$numeric | live$role %in% id_roles
+  # A numeric column under a sample-like header is either sample ids ("Strain":
+  # 1, 2, 3) or a sample called "Vector" in a wide table. It is ids only when
+  # it holds small whole numbers and the other value columns do not.
+  small_whole <- function(p) {
+    v <- suppressWarnings(as.numeric(df[[p]]))
+    v <- v[!is.na(v)]
+    length(v) > 0 && all(v == round(v)) && max(abs(v)) < 1000
+  }
+  named_sample <- live$numeric & live$role == "sample"
+  if (any(named_sample)) {
+    others <- live$pos[live$numeric & !is_id & !named_sample]
+    others_small <- length(others) > 0 && all(vapply(others, small_whole, logical(1)))
+    is_id[named_sample] <- vapply(live$pos[named_sample], small_whole, logical(1)) & !others_small
+  }
+  ids <- live[is_id, , drop = FALSE]
+  values <- live[!is_id, , drop = FALSE]            # numeric, and not named as an id
+  unnamed_values <- values[values$role != "cfu", , drop = FALSE]
+  text <- live[!live$numeric, , drop = FALSE]
+  # A column that can hold the sample names: one named for it, or text with no
+  # role of its own.
+  sample_cols <- ids[ids$role == "sample" | (!ids$numeric & ids$role %in% c("", "rowlabel")), , drop = FALSE]
+  plan <- function(layout, value_pos = integer(0), id_pos = integer(0), sample_pos = NA_integer_, how = "detected") {
+    list(layout = layout, value_pos = value_pos, id_pos = id_pos, sample_pos = sample_pos, how = how, columns = cls)
+  }
+  rows_unique <- function(id_pos) {
+    if (length(id_pos) == 0) return(nrow(df) <= 1)
+    !any(duplicated(do.call(paste, c(lapply(df[id_pos], as.character), sep = "\r"))))
+  }
+  reps_plan <- function(vals, how) {
+    sp <- sample_cols$pos[1]
+    plan("wide_reps", vals$pos, setdiff(ids$pos, sp), sp, how)
+  }
+
+  if (identical(layout, "long")) return(plan("long", how = "set by hand"))
+  if (identical(layout, "wide_samples")) {
+    if (nrow(values) == 0) return(plan("unreadable", how = paste0(
+      "Table layout is set to 'Wide: samples in columns', but this table has no column of numbers to read ",
+      "as a sample. Columns found: ", quote_names(cls$name), ". Set Table layout back to Detect automatically.")))
+    return(plan("wide_samples", values$pos, ids$pos, how = "set by hand"))
+  }
+  if (identical(layout, "wide_reps")) {
+    if (nrow(values) == 0 || nrow(sample_cols) == 0) return(plan("unreadable", how = paste0(
+      "Table layout is set to 'Wide: replicates in columns', which needs a column of sample names and ",
+      "at least one column of numbers. Columns found: ", quote_names(cls$name),
+      ". Set Table layout back to Detect automatically.")))
+    return(reps_plan(values, "set by hand"))
+  }
+
+  if (!any(live$numeric)) return(plan("long"))
+  named <- live[live$role == "cfu", , drop = FALSE]
+  if (nrow(named) == 1) return(plan("long"))
+  if (nrow(named) >= 2) {
+    # "CFU 1, CFU 2, CFU 3" beside a column of sample names is replicates in
+    # columns; "WT CFU/mL, mutant CFU/mL" with nothing else but ids is samples
+    # in columns. "Colonies" and "CFU/mL" side by side is an ordinary long sheet.
+    if (all(named$numeric) && nrow(unnamed_values) == 0) {
+      if (is_rep_family(named$name) && nrow(sample_cols) > 0 && rows_unique(ids$pos)) return(reps_plan(named, "detected"))
+      if (nrow(text) == 0 && !any(ids$role == "sample")) return(plan("wide_samples", named$pos, ids$pos))
+    }
+    return(plan("long"))
+  }
+  if (nrow(values) == 0) return(plan("long"))
+  if (nrow(values) >= 2 && is_rep_family(values$name) && nrow(sample_cols) > 0 && rows_unique(ids$pos)) {
+    return(reps_plan(values, "detected"))
+  }
+  # Samples are in rows, or there are several text columns, or a text column
+  # whose header does not say it is a treatment or a time: a long table whose
+  # measurement column the header does not name.
+  if (any(ids$role == "sample") || nrow(text) >= 2) return(plan("long"))
+  if (any(!ids$numeric & ids$role == "")) return(plan("long"))
+  if (nrow(values) == 1 && nrow(text) >= 1) return(plan("long"))
+  # Value columns of two kinds -- a few small whole numbers each repeated
+  # equally often (a replicate, a time, a dose) beside measurements -- are the
+  # id columns of a long table. A sample that was sterilised (a column of
+  # zeros) is not that: it does not cycle through a set of values.
+  id_like <- vapply(values$pos, function(p) {
+    v <- suppressWarnings(as.numeric(df[[p]]))
+    v <- v[!is.na(v)]
+    counts <- table(v)
+    length(counts) >= 2 && length(counts) < length(v) && all(v == round(v)) && max(abs(v)) < 1000 &&
+      length(unique(as.integer(counts))) == 1
+  }, logical(1))
+  if (any(id_like) && !all(id_like)) return(plan("long"))
+  plan("wide_samples", values$pos, ids$pos)
+}
+
+# A value cell as a number. A blank cell is a plate that was not counted and is
+# left out; a filled cell that is not a number ("TNTC") stays as a row with a
+# missing count, so it is reported with the other non-numeric rows.
+wide_cell_values <- function(x) {
+  if (is.numeric(x)) return(list(value = as.numeric(x), blank = is.na(x)))
+  chr <- as.character(x)
+  list(value = suppressWarnings(as.numeric(chr)), blank = is.na(chr) | !nzchar(trimws(chr)))
+}
+
+# Names for the columns a reshape adds, kept clear of the id columns it keeps.
+new_column_names <- function(wanted, existing) {
+  out <- wanted
+  for (i in seq_along(out)) {
+    k <- 1
+    while (tolower(out[i]) %in% tolower(c(existing, out[seq_len(i - 1)]))) {
+      k <- k + 1
+      out[i] <- paste0(wanted[i], " (", if (k == 2) "from the table" else k, ")")
+    }
+  }
+  out
+}
+
+id_column_names <- function(cls, id_pos) {
+  nm <- cls$name[match(id_pos, cls$pos)]
+  blank <- !nzchar(nm)
+  nm[blank] <- paste("Column", id_pos[blank])
+  make.unique(nm, sep = " ")
+}
+
+# Roles of the id columns a reshape keeps: time when the header says time,
+# a replicate column when it says so, otherwise the first one left is the
+# treatment.
+kept_column_roles <- function(cls, id_pos, id_names, skip_pos = integer(0)) {
+  role <- cls$role[match(id_pos, cls$pos)]
+  usable <- !(id_pos %in% skip_pos)
+  time <- id_names[usable & role == "time"][1]
+  replicate <- id_names[usable & role == "replicate"][1]
+  conc <- id_names[usable & role == "treatment"][1]
+  if (is.na(conc)) conc <- id_names[usable & !(role %in% c("time", "replicate", "aux"))][1]
+  list(concentration = if (is.na(conc)) NONE_COLUMN else conc,
+       time = if (is.na(time)) NONE_COLUMN else time,
+       replicate = replicate)
+}
+
+# Step 4a: samples in columns. Each value column is one sample; repeated column
+# names are replicates of it, and so are rows that repeat the id columns (a
+# Time column that restarts, or no id column at all).
+reshape_wide_samples <- function(df, plan) {
+  cls <- plan$columns
+  n <- nrow(df)
+  vp <- plan$value_pos
+  k <- length(vp)
+  id_pos <- plan$id_pos
+  id_names <- id_column_names(cls, id_pos)
+  sample_name <- sample_header_base(cls$name[match(vp, cls$pos)])
+  sample_name[!nzchar(sample_name)] <- paste("Column", vp[!nzchar(sample_name)])
+  col_rep <- stats::ave(seq_len(k), sample_name, FUN = seq_along)
+  roles <- kept_column_roles(cls, id_pos, id_names)
+  rep_pos <- if (is.na(roles$replicate)) integer(0) else id_pos[match(roles$replicate, id_names)]
+  key_pos <- setdiff(id_pos, rep_pos)
+  key <- if (length(key_pos) > 0) do.call(paste, c(lapply(df[key_pos], as.character), sep = "\r")) else rep("", n)
+  row_rep <- stats::ave(seq_len(n), key, FUN = seq_along)
+  col_repeats <- any(col_rep > 1)
+  row_repeats <- any(row_rep > 1)
+
+  cells <- lapply(vp, function(p) wide_cell_values(df[[p]]))
+  rows <- rep(seq_len(n), times = k)
+  cols <- rep(seq_len(k), each = n)
+  replicate <- if (length(rep_pos) == 1) {
+    base <- as.character(df[[rep_pos]])[rows]
+    if (col_repeats) paste0(base, ".", col_rep[cols]) else base
+  } else if (col_repeats && row_repeats) paste0(row_rep[rows], ".", col_rep[cols])
+    else if (col_repeats) col_rep[cols]
+    else row_rep[rows]
+  added <- new_column_names(c("Sample", "Replicate", "CFU"), id_names)
+  out <- c(
+    stats::setNames(lapply(id_pos, function(p) df[[p]][rows]), id_names),
+    stats::setNames(list(sample_name[cols], replicate,
+                         unlist(lapply(cells, `[[`, "value"), use.names = FALSE)), added)
+  )
+  blank <- unlist(lapply(cells, `[[`, "blank"), use.names = FALSE)
+  out <- tibble::as_tibble(out, .name_repair = "minimal")[!blank, , drop = FALSE]
+
+  per_cell <- if (nrow(out) == 0) 0L else max(table(paste(key[rows][!blank], sample_name[cols][!blank], sep = "\r")))
+  n_samples <- length(unique(sample_name))
+  rep_text <- if (length(rep_pos) == 1) paste0("replicates from the ", quote_names(roles$replicate), " column")
+    else if (per_cell <= 1) "one value per sample, so no replicates"
+    else if (col_repeats && row_repeats) paste0(count_phrase(per_cell, "replicate"), " from repeated column names and repeated rows")
+    else if (col_repeats) paste0(count_phrase(per_cell, "replicate"), " from repeated column names")
+    else if (length(key_pos) > 0) paste0(count_phrase(per_cell, "replicate"), " from rows that repeat ", quote_names(id_names[match(key_pos, id_pos)]))
+    else paste0("each row a replicate (", count_phrase(per_cell, "replicate"), ")")
+  kept <- if (length(id_names) > 0) paste0(quote_names(id_names), " kept as ", if (length(id_names) == 1) "a column" else "columns") else NULL
+  list(
+    data = out,
+    roles = list(sample = added[1], concentration = roles$concentration, time = roles$time,
+                 replicate = added[2], cfu = added[3]),
+    reshape = list(samples = n_samples, replicates = as.integer(per_cell), blank_cells = sum(blank),
+                   kept_columns = id_names,
+                   text = paste0("Read as a wide table: ", count_phrase(n_samples, "sample"), " in columns, ",
+                                 paste(c(rep_text, kept), collapse = ", "), "."))
+  )
+}
+
+# Step 4b: replicates in columns. Each row is one sample (or one sample at one
+# treatment and time); each value column is one replicate of it.
+reshape_wide_reps <- function(df, plan) {
+  cls <- plan$columns
+  n <- nrow(df)
+  vp <- plan$value_pos
+  k <- length(vp)
+  sp <- plan$sample_pos
+  id_pos <- c(sp, plan$id_pos)
+  id_names <- id_column_names(cls, id_pos)
+  rep_label <- trimws(cls$name[match(vp, cls$pos)])
+  rep_label[!nzchar(rep_label)] <- as.character(which(!nzchar(rep_label)))
+  rep_label <- make.unique(rep_label, sep = ".")
+  roles <- kept_column_roles(cls, id_pos, id_names, skip_pos = sp)
+  rep_pos <- if (is.na(roles$replicate)) integer(0) else id_pos[match(roles$replicate, id_names)]
+  # Rows that repeat a sample are further replicates of it, not overwrites.
+  key <- do.call(paste, c(lapply(df[setdiff(id_pos, rep_pos)], as.character), sep = "\r"))
+  row_rep <- stats::ave(seq_len(n), key, FUN = seq_along)
+
+  cells <- lapply(vp, function(p) wide_cell_values(df[[p]]))
+  rows <- rep(seq_len(n), each = k)
+  cols <- rep(seq_len(k), times = n)
+  value <- as.vector(t(do.call(cbind, lapply(cells, `[[`, "value"))))
+  blank <- as.vector(t(do.call(cbind, lapply(cells, `[[`, "blank"))))
+  replicate <- if (length(rep_pos) == 1) {
+    base <- as.character(df[[rep_pos]])[rows]
+    if (k > 1) paste0(base, ".", rep_label[cols]) else base
+  } else if (any(row_rep > 1)) paste0(rep_label[cols], ".", row_rep[rows])
+    else rep_label[cols]
+  added <- new_column_names(c("Replicate", "CFU"), id_names)
+  out <- c(
+    stats::setNames(lapply(id_pos, function(p) df[[p]][rows]), id_names),
+    stats::setNames(list(replicate, value), added)
+  )
+  out <- tibble::as_tibble(out, .name_repair = "minimal")[!blank, , drop = FALSE]
+  n_samples <- length(unique(as.character(df[[sp]])))
+  shown <- if (k > 4) paste0(paste(rep_label[1:3], collapse = ", "), ", ...") else paste(rep_label, collapse = ", ")
+  list(
+    data = out,
+    roles = list(sample = id_names[1], concentration = roles$concentration, time = roles$time,
+                 replicate = added[1], cfu = added[2]),
+    reshape = list(samples = n_samples, replicates = k, blank_cells = sum(blank),
+                   kept_columns = id_names[-1],
+                   text = paste0("Read as a wide table: ", count_phrase(k, "replicate"), " in columns (", shown, "), ",
+                                 count_phrase(n_samples, "sample"), " in rows from ", quote_names(id_names[1]),
+                                 if (length(id_names) > 1) paste0(", ", quote_names(id_names[-1]), " kept as ",
+                                                                   if (length(id_names) == 2) "a column" else "columns") else "",
+                                 "."))
+  )
+}
+
+# Step 5: which column plays which role in a long table. Treatment, time and
+# replicate fall back to NONE_COLUMN; the sample to the first column that is
+# not numbers; the CFU column to the only numeric column nothing else claimed.
+# An empty string means "could not tell" and is the user's to choose.
+guess_roles <- function(df) {
+  cols <- names(df)
+  pick <- function(role) guess_column(cols, ROLE_CANDIDATES[[role]], fallback = NA_character_)
+  r <- lapply(stats::setNames(nm = names(ROLE_CANDIDATES)), pick)
+  numeric <- vapply(df, column_is_numeric_like, logical(1), USE.NAMES = FALSE)
+  empty <- vapply(df, column_is_empty, logical(1), USE.NAMES = FALSE)
+  if (is.na(r$sample)) {
+    taken <- unlist(r[c("concentration", "time", "replicate", "cfu")])
+    text <- cols[!numeric & !empty]
+    r$sample <- c(setdiff(text, taken), text)[1]
+  }
+  if (is.na(r$cfu)) {
+    left <- setdiff(cols[numeric], unlist(r[c("sample", "concentration", "time", "replicate")]))
+    r$cfu <- if (length(left) == 1) left else NA_character_
+  }
+  for (role in c("concentration", "time", "replicate")) if (is.na(r[[role]])) r[[role]] <- NONE_COLUMN
+  for (role in c("sample", "cfu")) if (is.na(r[[role]])) r[[role]] <- ""
+  r
+}
+
+# The whole import. Returns ok/message, the LONG table, the role guesses and
+# `info`, the one description of how the file was read.
+import_cfu_file <- function(path, name = basename(path), csv_format = "auto", sheet = NULL, layout = "auto",
+                            have_readxl = requireNamespace("readxl", quietly = TRUE)) {
+  layout <- if (isTRUE(layout %in% TABLE_LAYOUTS)) layout else "auto"
+  read <- read_cfu_file(path, name, csv_format, sheet, have_readxl)
+  info <- c(read$info, list(layout_requested = layout, layout = NA_character_, layout_how = NA_character_,
+                            reshape = NULL))
+  if (!isTRUE(read$ok)) return(import_failure(read$message, info))
+  plan <- plan_table_layout(read$data, layout)
+  if (identical(plan$layout, "unreadable")) return(import_failure(plan$how, info))
+  info$layout <- plan$layout
+  info$layout_how <- if (identical(plan$how, "set by hand")) "set by hand" else "detected automatically"
+  if (identical(plan$layout, "long")) {
+    dat <- read$data
+    names(dat) <- repair_names_unique(names(dat))
+    roles <- guess_roles(dat)
+  } else {
+    shaped <- if (identical(plan$layout, "wide_samples")) reshape_wide_samples(read$data, plan)
+              else reshape_wide_reps(read$data, plan)
+    dat <- shaped$data
+    roles <- shaped$roles
+    info$reshape <- shaped$reshape
+    if (nrow(dat) == 0) {
+      return(import_failure(paste0(
+        sub("\\.$", "", shaped$reshape$text), ", but every value cell is blank, so there is nothing to plot."), info))
+    }
+  }
+  info$columns <- names(dat)
+  list(ok = TRUE, message = NULL, data = dat, roles = roles, info = info)
+}
+
+# How the file was read, as the sentences the banner shows. `mapping` adds the
+# roles the file has no column for.
+import_sentences <- function(info, mapping = NULL) {
+  out <- character(0)
+  if (identical(info$source_kind, "excel") && !is.na(info$sheet %||% NA)) {
+    out <- c(out, if (length(info$sheets) > 1) paste0(
+      "Read sheet ", quote_names(info$sheet), ", one of ", length(info$sheets), " in this workbook.")
+      else paste0("Read sheet ", quote_names(info$sheet), " of the workbook."))
+  }
+  if (isTRUE(info$skipped_lines > 0)) {
+    out <- c(out, paste0("Skipped ", count_phrase(info$skipped_lines, "line"), " above the header row."))
+  }
+  hand <- identical(info$layout_how, "set by hand")
+  if (!is.null(info$reshape)) {
+    out <- c(out, paste0(info$reshape$text, if (hand) " Table layout is set by hand; set it to Detect automatically to let the app choose."
+                                            else " Change it under Table layout."))
+    if (isTRUE(info$reshape$blank_cells > 0)) {
+      out <- c(out, paste0(count_phrase(info$reshape$blank_cells, "blank cell"),
+                           " left out as plates that were not counted, not zeros."))
+    }
+  } else if (hand) {
+    out <- c(out, "Read as a long table because Table layout is set to Long.")
+  }
+  none <- roles_set_to_none(mapping)
+  if ("treatment" %in% none) out <- c(out, "No treatment column: samples are compared directly.")
+  if ("time" %in% none) out <- c(out, "No time column: one unlabelled timepoint.")
+  if ("replicate" %in% none) out <- c(out, "No replicate column: each row is its own replicate within its group.")
+  out
+}
+
+roles_set_to_none <- function(mapping) {
+  if (is.null(mapping)) return(character(0))
+  c(if (role_is_none(mapping$concentration)) "treatment",
+    if (role_is_none(mapping$time)) "time",
+    if (role_is_none(mapping$replicate)) "replicate")
+}
+
+# The same description as a record, for the manifest, the bundle README and the
+# header of recreate_figure.R.
+import_record <- function(info, mapping = NULL) {
+  none <- roles_set_to_none(mapping)
+  list(
+    file = info$file %||% NA_character_,
+    file_type = if (identical(info$source_kind, "excel")) "Excel workbook" else "delimited text",
+    csv_dialect = info$csv_format %||% NA_character_,
+    sheet = info$sheet %||% NA_character_,
+    lines_skipped_above_header = as.integer(info$skipped_lines %||% 0L),
+    table_layout = table_layout_label(info$layout),
+    table_layout_choice = info$layout_how %||% NA_character_,
+    reshape = if (is.null(info$reshape)) NA_character_ else info$reshape$text,
+    blank_cells_left_out = if (is.null(info$reshape)) 0L else as.integer(info$reshape$blank_cells),
+    roles_set_to_none = if (length(none) == 0) "none: every role has a column" else paste(none, collapse = ", "),
+    description = paste(c(
+      paste0("Table layout: ", table_layout_label(info$layout), " (", info$layout_how %||% "", ")."),
+      import_sentences(info, mapping)), collapse = " ")
+  )
+}
+
+# The record as lines of plain text.
+import_record_lines <- function(rec) {
+  c(
+    paste0("File type:      ", rec$file_type,
+           if (!is.na(rec$csv_dialect)) paste0(" (", rec$csv_dialect, ")") else "",
+           if (!is.na(rec$sheet)) paste0(", sheet '", rec$sheet, "'") else ""),
+    paste0("Lines skipped:  ", rec$lines_skipped_above_header, " above the header row"),
+    paste0("Table layout:   ", rec$table_layout, " (", rec$table_layout_choice, ")"),
+    if (!is.na(rec$reshape)) paste0("Reshaped:       ", rec$reshape) else NULL,
+    if (rec$blank_cells_left_out > 0) paste0("Blank cells:    ", rec$blank_cells_left_out, " left out as missing plates") else NULL,
+    paste0("Roles with no column: ", rec$roles_set_to_none)
+  )
+}
+
+# D6: the table was read, but it is not a CFU table the app can use yet.
+unassigned_roles_message <- function(cols, missing_roles) {
+  paste0(
+    "This does not look like a CFU table yet. Columns found: ", quote_names(cols), ". ",
+    "The app needs a column of sample names and a column of counts (CFU); treatment, time and replicate ",
+    "columns are optional. No column could be assigned as the ", paste(missing_roles, collapse = " or the "),
+    " column: choose it in the column menus, or change Table layout if the samples or the replicates are in columns."
+  )
+}
+
+# Why a mapped table left nothing to plot, in terms of the user's own column.
+no_rows_message <- function(raw, mapping, lod_mode = "exclude") {
+  roles <- mapped_roles(raw, mapping)
+  cfu_name <- mapping$cfu
+  if (!any(!is.na(roles$cfu) & roles$cfu > 0)) {
+    cell <- as.character(roles$cfu_raw)
+    cell <- cell[!is.na(cell) & nzchar(trimws(cell))][1]
+    # Numbers, but none above zero: the column may be right and the rule wrong.
+    only_nonpositive <- any(!is.na(roles$cfu)) && !identical(lod_mode, "substitute")
+    return(paste0(
+      "The CFU column ", quote_names(cfu_name), " has no positive numbers, so there is nothing to plot",
+      if (is.na(cell)) " (every cell is blank)" else paste0(" (for example, one cell reads '", cell, "')"), ". ",
+      if (only_nonpositive)
+        "Counts at or below zero are excluded unless a limit of detection is set under Counts at or below zero. "
+      else "",
+      "Choose the column that holds the counts under CFU column, or change Table layout if the samples or ",
+      "the replicates are in columns."))
+  }
+  counted <- !is.na(roles$cfu)
+  empty <- c(
+    if (all(is.na(roles$sample[counted]))) paste0("the sample column ", quote_names(mapping$sample)),
+    if (all(is.na(roles$concentration[counted]))) paste0("the treatment column ", quote_names(mapping$concentration)),
+    if (all(is.na(roles$time[counted]))) paste0("the time column ", quote_names(mapping$time))
+  )
+  if (length(empty) > 0) {
+    return(paste0("No row can be plotted: ", paste(empty, collapse = " and "),
+                  " is blank on every row that has a count. Choose another column for it, or (none in this file)."))
+  }
+  "No row has a sample, a treatment, a time and a positive count together, so there is nothing to plot."
 }
 
 model_formula <- function(dat) {
@@ -2058,6 +2852,11 @@ bar_keys <- function(dat, plot_mode) {
   cols <- bar_key_columns(plot_mode)
   cols <- cols[cols %in% names(dat)]
   if (length(cols) == 0) return(character(0))
+  # A role the file has no column for is one empty label; leave it out of the
+  # key rather than naming every bar " · 0".
+  labelled <- cols[!vapply(cols, function(cc) is_blank_factor(dat[[cc]]), logical(1))]
+  if (length(labelled) == 0) return(rep("All bars", nrow(dat)))
+  cols <- labelled
   parts <- lapply(cols, function(cc) as.character(dat[[cc]]))
   do.call(paste, c(parts, list(sep = " · ")))
 }
@@ -2110,20 +2909,24 @@ figure_key_mapping <- function(dat, sumdat, plot_mode, input, bar_palette = NULL
   } else if (identical(plot_mode, "combined")) {
     values <- registry_colours(sample_palette, levels(dat$sample), "samples")
     variable <- "sample"
-  } else if (identical(plot_mode, "sample_both")) {
+  } else if (identical(plot_mode, "sample_both") && !is_blank_factor(dat$time_min)) {
     values <- registry_colours(time_palette, levels(dat$time_min), "times")
     variable <- "time_min"
   } else {
-    # One sample at one timepoint, one colour. Its name is the sample shown.
+    # One sample at one timepoint (or a file with no time column, where there
+    # are no timepoints to colour by): one colour. Its name is the sample shown.
     nm <- if ("sample" %in% names(dat)) unique(as.character(dat$sample)) else character(0)
     nm <- if (length(nm) == 1 && !is.na(nm)) nm else "All bars"
     values <- setNames(input$single_color %||% "grey35", nm)
     variable <- "key_group"
   }
 
-  drawn <- if (identical(variable, "key_group")) names(values) else {
+  # Per-bar keys were computed from the summary just above, so every one of
+  # them is drawn. (Looking them up as a column found none -- the bar_key
+  # column is added later, by the figure -- and left the text starter empty.)
+  drawn <- if (variable %in% c("key_group", "bar_key")) names(values) else {
     unique(c(as.character(sumdat[[variable]] %||% character(0)),
-             if (!identical(variable, "bar_key")) as.character(dat[[variable]] %||% character(0))))
+             as.character(dat[[variable]] %||% character(0))))
   }
   shown <- names(values)[names(values) %in% drawn]
   draw_bars <- identical(input$chart_geom %||% "bar", "bar")
@@ -2168,6 +2971,15 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   font_fam <- resolve_font_family(font_family_request(input$font_family, input$font_family_custom))$family
 
   is_survival <- identical(plot_mode, "survival")
+  # Roles the file has no column for arrive as one empty label. With no time
+  # column there is nothing to facet by or to colour by, so the figure draws no
+  # strip and no timepoint legend; with no treatment column the x axis has one
+  # unlabelled position and the default "Treatment" title would name a thing
+  # the file does not have.
+  no_time <- is_blank_factor(dat$time_min)
+  no_treatment <- is_blank_factor(sumdat$concentration_label)
+  x_title <- input$x_label
+  if (no_treatment && identical(trimws(x_title %||% ""), "Treatment")) x_title <- NULL
   # The plotted quantity is already a log10 ratio. Sending it through the
   # raw-CFU log axis would log it a second time: the reference line collapses to
   # -Inf, and every replicate that lost ground becomes log10 of a negative
@@ -2314,9 +3126,13 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     # A survival test outside survival mode, or a timepoint test inside it, is
     # refused by current_stats() -- so no test ran and the caption must not
     # claim one. The caption and the Statistics tab have to tell one story.
+    # Nor can a test between timepoints or treatments have run on a file that
+    # has no time or no treatment column.
     stats_ran <- !identical(input$comparison %||% "auto", "none") &&
       !(identical(resolved_cmp, "survival_vs_zero") && !is_survival) &&
-      !(identical(resolved_cmp, "time") && is_survival)
+      !(identical(resolved_cmp, "time") && is_survival) &&
+      !(identical(resolved_cmp, "time") && no_time) &&
+      !(resolved_cmp %in% c("concentration_vs_control", "concentration_all") && no_treatment)
     if (stats_ran) {
       # A paired between-construct test rests on a claim the data cannot prove,
       # so the figure has to state that the claim was made.
@@ -2568,7 +3384,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     p <- p +
       scale_x_discrete(drop = FALSE) +
       scale_fill_manual(values = fill_values, guide = fill_guide) +
-      labs(x = input$x_label, y = y_lab, fill = input$legend_title,
+      labs(x = x_title, y = y_lab, fill = input$legend_title,
            title = input$plot_title, subtitle = subtitle_text)
   } else if (plot_mode == "combined") {
     dodge_pos <- position_dodge(width = dodge_width)
@@ -2596,12 +3412,12 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       )
     }
     p <- add_n_labels(p, dodge_pos, "sample")
+    if (!no_time) p <- p + facet_wrap(~ time_min, nrow = 1)
     p <- p +
-      facet_wrap(~ time_min, nrow = 1) +
       scale_x_discrete(drop = FALSE) +
       scale_fill_manual(values = fill_values, guide = fill_guide) +
-      labs(x = input$x_label, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
-  } else if (plot_mode == "sample_both") {
+      labs(x = x_title, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
+  } else if (plot_mode == "sample_both" && !no_time) {
     dodge_pos <- position_dodge(width = dodge_width)
     p <- if (per_bar_color) {
       ggplot(sumdat, aes(x = concentration_label, y = mean_y, fill = bar_key, group = time_min))
@@ -2627,7 +3443,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     p <- p +
       scale_x_discrete(drop = FALSE) +
       scale_fill_manual(values = fill_values, guide = fill_guide) +
-      labs(x = input$x_label, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
+      labs(x = x_title, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
   } else {
     # One colour, or one per bar: either way the fill is mapped (to key_group or
     # bar_key) so it comes from fill_values like every other mode.
@@ -2647,7 +3463,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     p <- p +
       scale_x_discrete(drop = FALSE) +
       scale_fill_manual(values = fill_values, guide = fill_guide) +
-      labs(x = input$x_label, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
+      labs(x = x_title, y = y_lab, fill = input$legend_title, title = input$plot_title, subtitle = subtitle_text)
   }
 
   if (nrow(ann) > 0) {
@@ -2679,6 +3495,11 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       axis.title.x = element_text(hjust = input$x_title_hjust %||% 0.5, family = font_fam),
       axis.title.y = element_text(hjust = input$y_title_hjust %||% 0.5, family = font_fam)
     )
+
+  # One unlabelled position needs no tick mark under it.
+  if (no_treatment && !identical(input$bar_orientation, "horizontal")) {
+    p <- p + theme(axis.ticks.x = element_blank())
+  }
 
   # The n row sits outside the panel between the tick labels and the axis title,
   # so the title has to move down and the plot needs bottom margin for both.
@@ -3459,7 +4280,12 @@ ui <- fluidPage(
   ),
   sidebarLayout(
     sidebarPanel(
-      fileInput("file", "Upload CFU CSV", accept = c(".csv", ".tsv", ".txt")),
+      fileInput("file", "Upload CFU table (CSV or Excel)", accept = c(".csv", ".tsv", ".txt", ".xlsx", ".xls")),
+      # Table layout and the sheet describe the DATA, not the figure: they are
+      # rendered by the server and are deliberately not plot settings, so no
+      # preset or paper style carries them to another file.
+      uiOutput("layout_ui"),
+      uiOutput("sheet_ui"),
       # CPS-9: a European export writes 1,5E+08 with ; separators. Auto-detect
       # covers the common case; the explicit settings cover the rest.
       selectInput("csv_format", "CSV dialect", choices = c(
@@ -3471,6 +4297,8 @@ ui <- fluidPage(
       actionButton("use_demo", "Load dummy example data"),
       downloadButton("download_template", "Download dummy/template CSV"),
       tags$hr(),
+      # How the file was read, or why it could not be.
+      uiOutput("import_banner"),
       uiOutput("mapping_ui"),
       tags$hr(),
       # CPS-3: zero colonies is a measurement, not a gap. Which of the two
@@ -3805,27 +4633,76 @@ server <- function(input, output, session) {
 
   active_source <- reactiveVal("demo")
 
+  # Table layout belongs to the file in front of the user, so a new file (or
+  # the demo data) starts from automatic detection again. The choice is held
+  # here rather than read straight from the input, so a layout forced for the
+  # previous file is never applied to the next one, not even for one flush.
+  layout_choice <- reactiveVal("auto")
+  reset_layout <- function() {
+    layout_choice("auto")
+    updateSelectInput(session, "table_layout", selected = "auto")
+  }
+  observeEvent(input$table_layout, {
+    layout_choice(if (isTRUE(input$table_layout %in% TABLE_LAYOUTS)) input$table_layout else "auto")
+  })
+
   observeEvent(input$use_demo, {
     active_source("demo")
+    reset_layout()
   })
 
   observeEvent(input$file, {
     active_source("upload")
+    reset_layout()
+  })
+
+  output$layout_ui <- renderUI({
+    tagList(
+      selectInput("table_layout", "Table layout", choices = TABLE_LAYOUTS, selected = "auto"),
+      helpText("Long: one row per plate. Wide: one column per sample (replicates as repeated ",
+               "columns or stacked blocks of rows), or one row per sample with replicates in columns.")
+    )
+  })
+
+  # Sheets of an uploaded workbook; the menu appears only when there is a choice.
+  upload_sheets <- reactive({
+    if (!identical(active_source(), "upload") || is.null(input$file)) return(character(0))
+    ext <- tolower(tools::file_ext(input$file$name %||% input$file$datapath))
+    if (!(ext %in% c("xlsx", "xlsm", "xls")) || !requireNamespace("readxl", quietly = TRUE)) return(character(0))
+    tryCatch(readxl::excel_sheets(input$file$datapath), error = function(e) character(0))
+  })
+
+  output$sheet_ui <- renderUI({
+    sheets <- upload_sheets()
+    if (length(sheets) < 2) return(NULL)
+    selectInput("excel_sheet", "Sheet", choices = sheets, selected = sheets[1])
+  })
+
+  # The import: the long table, the role guesses, and the one description of
+  # how the file was read. Never raises; a file that cannot be read comes back
+  # as ok = FALSE with a sentence.
+  import_result <- reactive({
+    fmt <- input$csv_format %||% "auto"
+    if (identical(active_source(), "upload") && !is.null(input$file)) {
+      import_cfu_file(input$file$datapath, input$file$name %||% basename(input$file$datapath),
+                      csv_format = fmt, sheet = input$excel_sheet, layout = layout_choice())
+    } else if (!file.exists(demo_file)) {
+      import_failure("Upload a CSV or restore the dummy example data file.")
+    } else {
+      import_cfu_file(demo_file, demo_file, csv_format = fmt, layout = layout_choice())
+    }
   })
 
   raw_data <- reactive({
-    fmt <- input$csv_format %||% "auto"
-    if (identical(active_source(), "upload") && !is.null(input$file)) {
-      raw <- read_cfu_csv(input$file$datapath, fmt)
-    } else {
-      validate(need(file.exists(demo_file), "Upload a CSV or restore the dummy example data file."))
-      raw <- read_cfu_csv(demo_file, fmt)
-    }
-    fmt_used <- attr(raw, "csv_format")
-    names(raw) <- clean_names(names(raw))
-    attr(raw, "csv_format") <- fmt_used
+    res <- import_result()
+    validate(need(isTRUE(res$ok), res$message %||% "The file could not be read."))
+    raw <- res$data
+    attr(raw, "csv_format") <- res$info$csv_format
+    attr(raw, "import") <- res$info
     raw
   })
+
+  import_info <- reactive(attr(raw_data(), "import"))
 
   data_source_label <- reactive({
     if (identical(active_source(), "upload") && !is.null(input$file)) {
@@ -3836,21 +4713,62 @@ server <- function(input, output, session) {
   })
 
   column_mapping <- reactive({
-    req(input$col_sample, input$col_conc, input$col_time, input$col_rep, input$col_cfu)
-    # Resolve the two sentinels to a real column name or to NA. Everything
-    # downstream sees only "a column, or none".
+    cols <- names(raw_data())
+    picks <- list(sample = input$col_sample, concentration = input$col_conc, time = input$col_time,
+                  replicate = input$col_rep, cfu = input$col_cfu)
     bio <- input$col_bio_rep %||% "__same__"
+    # D1. When a new file replaces the loaded one, the column menus still hold
+    # the OLD file's names for a flush or more. A mapping that names a column
+    # this table does not have is not ready yet -- it is never handed on.
+    req(!any(vapply(picks, is.null, logical(1))))
+    known <- function(v, also = character(0)) length(v) == 1 && !is.na(v) && v %in% c(cols, also)
+    req(known(picks$sample, ""), known(picks$cfu, ""),
+        known(picks$concentration, NONE_COLUMN), known(picks$time, NONE_COLUMN),
+        known(picks$replicate, NONE_COLUMN), known(bio, c("__same__", NONE_COLUMN)))
+    # D6. The sample and CFU columns are the two the app cannot do without.
+    unassigned <- c(if (!nzchar(picks$sample)) "sample", if (!nzchar(picks$cfu)) "CFU")
+    validate(need(length(unassigned) == 0, unassigned_roles_message(cols, unassigned)))
+    # Resolve the sentinels to a real column name or to NA. Everything
+    # downstream sees only "a column, or none".
+    none_to_na <- function(v) if (identical(v, NONE_COLUMN)) NA_character_ else v
+    replicate <- none_to_na(picks$replicate)
     bio <- if (identical(bio, "__none__")) NA_character_
-           else if (identical(bio, "__same__")) input$col_rep
+           else if (identical(bio, "__same__")) replicate
            else bio
     list(
-      sample = input$col_sample,
-      concentration = input$col_conc,
-      time = input$col_time,
-      replicate = input$col_rep,
+      sample = picks$sample,
+      concentration = none_to_na(picks$concentration),
+      time = none_to_na(picks$time),
+      replicate = replicate,
       bio_replicate = bio,
-      cfu = input$col_cfu
+      cfu = picks$cfu
     )
+  })
+
+  # What the import says about the file, plus what the mapping adds to it.
+  import_notes <- reactive({
+    res <- import_result()
+    if (!isTRUE(res$ok)) return(list(ok = FALSE, text = res$message %||% "The file could not be read."))
+    mapping <- tryCatch(column_mapping(), shiny.silent.error = function(e) e)
+    if (inherits(mapping, "error")) {
+      # Waiting for the menus says nothing; a role nobody could assign says why.
+      msg <- conditionMessage(mapping)
+      return(list(ok = !nzchar(msg), text = if (nzchar(msg)) msg else import_sentences(res$info)))
+    }
+    used <- unlist(mapping[c("sample", "concentration", "time", "replicate", "bio_replicate", "cfu")])
+    unused <- setdiff(names(res$data), used)
+    list(ok = TRUE, text = c(
+      import_sentences(res$info, mapping),
+      if (length(unused) > 0 && length(roles_set_to_none(mapping)) > 0)
+        paste0("Not used: ", quote_names(unused), ".")
+    ))
+  })
+
+  output$import_banner <- renderUI({
+    notes <- import_notes()
+    if (!isTRUE(notes$ok)) return(div(class = "lab-tip warn", notes$text))
+    if (length(notes$text) == 0) return(NULL)
+    div(class = "lab-tip ok", lapply(notes$text, function(t) div(t)))
   })
 
   output$axis_limit_ui <- renderUI({
@@ -4255,12 +5173,23 @@ server <- function(input, output, session) {
   })
 
   output$mapping_ui <- renderUI({
-    cols <- names(raw_data())
+    res <- import_result()
+    # A file that could not be read has no columns to map; the banner says why.
+    if (!isTRUE(res$ok)) return(NULL)
+    cols <- names(res$data)
+    guess <- res$roles
+    # Treatment, time and replicate may be absent from a file. The sample and
+    # the CFU column may not, so a guess that found none asks instead of
+    # settling on the first column.
+    optional <- c("(none in this file)" = NONE_COLUMN, setNames(as.list(cols), cols))
+    required <- function(sel) if (nzchar(sel)) cols else c("Choose a column" = "", setNames(as.list(cols), cols))
     tagList(
-      selectInput("col_sample", "Sample/vector column", choices = cols, selected = guess_column(cols, c("sample", "strain", "vector", "construct", "plasmid", "genotype", "group"))),
-      selectInput("col_conc", "Treatment/dose/condition column", choices = cols, selected = guess_column(cols, c("treatment", "condition", "dose", "concentration", "inducer", "induction", "iptg", "arabinose", "atc"))),
-      selectInput("col_time", "Time column", choices = cols, selected = guess_column(cols, c("time", "timepoint", "minutes", "hours"))),
-      selectInput("col_rep", "Replicate column", choices = cols, selected = guess_column(cols, c("replicate", "rep", "biorep", "trial"))),
+      helpText("Only the sample and CFU columns are required. Treatment, time and replicate ",
+               "can each be set to (none in this file)."),
+      selectInput("col_sample", "Sample/vector column", choices = required(guess$sample), selected = guess$sample),
+      selectInput("col_conc", "Treatment/dose/condition column", choices = optional, selected = guess$concentration),
+      selectInput("col_time", "Time column", choices = optional, selected = guess$time),
+      selectInput("col_rep", "Replicate column", choices = optional, selected = guess$replicate),
       # The unit of replication is a claim about how the experiment was run, and
       # the CSV cannot settle it: four rows sharing a replicate label are four
       # plates of one culture in some files and four cultures in others. The app
@@ -4280,7 +5209,7 @@ server <- function(input, output, session) {
         "technical repeats of one biological replicate and are averaged on the log10 scale ",
         "before any test, so n counts cultures, not plates."
       ),
-      selectInput("col_cfu", "CFU column", choices = cols, selected = guess_column(cols, c("cfu", "cfuperml", "cfuml", "count", "colonies", "titer", "titre")))
+      selectInput("col_cfu", "CFU column", choices = required(guess$cfu), selected = guess$cfu)
     )
   })
 
@@ -4398,8 +5327,11 @@ server <- function(input, output, session) {
   current_levels <- reactive({
     d <- tryCatch(cfu_data(), error = function(e) NULL)
     if (is.null(d)) return(list(samples = character(0), times = character(0)))
+    # A file with no time column has one unlabelled timepoint, which has no
+    # name to key a colour by.
+    times <- levels(droplevels(as.factor(d$time_min)))
     list(samples = levels(droplevels(as.factor(d$sample))),
-         times = levels(droplevels(as.factor(d$time_min))))
+         times = times[nzchar(times)])
   })
 
   observeEvent(current_levels(), {
@@ -4438,6 +5370,9 @@ server <- function(input, output, session) {
     lv <- current_levels()[[kind]]
     what <- if (identical(kind, "samples")) "sample" else "timepoint"
     if (length(lv) == 0) {
+      if (identical(kind, "times") && isTRUE(tryCatch(no_time_column(), error = function(e) FALSE))) {
+        return(helpText("This file has no time column, so there are no timepoints to colour."))
+      }
       return(helpText(paste0("Load data to get one colour picker per ", what, ".")))
     }
     cols <- registry_colours(isolate(colour_registry())[[kind]], lv, kind)
@@ -4483,7 +5418,7 @@ server <- function(input, output, session) {
     # starts the same colour and the user has to set all of them by hand.
     if (input$plot_mode %in% c("combined", "survival") && grp %in% lv_sample) {
       unname(registry_colours(colour_registry()$samples, lv_sample, "samples")[grp])
-    } else if (identical(input$plot_mode, "sample_both") && grp %in% lv_time) {
+    } else if (identical(input$plot_mode, "sample_both") && nzchar(grp) && grp %in% lv_time) {
       unname(registry_colours(colour_registry()$times, lv_time, "times")[grp])
     } else {
       input$single_color %||% okabe_ito[1]
@@ -4548,7 +5483,7 @@ server <- function(input, output, session) {
   dropped_rows <- reactive({
     raw <- raw_data()
     mapping <- column_mapping()
-    vals <- suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+    vals <- mapped_roles(raw, mapping)$cfu
     non_numeric <- sum(is.na(vals))
     nonpositive <- sum(vals <= 0, na.rm = TRUE)
     list(
@@ -4560,9 +5495,11 @@ server <- function(input, output, session) {
   })
 
   cfu_data <- reactive({
-    prep_cfu_data(
-      raw_data(),
-      column_mapping(),
+    raw <- raw_data()
+    mapping <- column_mapping()
+    out <- prep_cfu_data(
+      raw,
+      mapping,
       treatment_unit = input$treatment_unit %||% "",
       time_unit = input$time_unit %||% "min",
       append_treatment_unit = isTRUE(input$append_treatment_unit),
@@ -4571,14 +5508,52 @@ server <- function(input, output, session) {
       lod_value = input$lod_value %||% LOD_DEFAULT,
       lod_rule = input$lod_rule %||% "lod"
     )
+    # D6. A table with nothing left to plot says why, once, in terms of the
+    # column that was mapped -- every output then shows the same sentence.
+    if (nrow(out) == 0) {
+      validate(need(FALSE, no_rows_message(raw, mapping, input$lod_mode %||% "exclude")))
+    }
+    out
   })
+
+  # Which roles this file has no column for, read off the prepared data so it
+  # is the same answer the figure code reaches.
+  no_time_column <- reactive(is_blank_factor(cfu_data()$time_min))
+  no_treatment_column <- reactive(is_blank_factor(cfu_data()$concentration_label))
+
+  # NULL while the data is not ready or cannot be plotted. The banner and the
+  # figure area say why; the panels that only exist to filter or summarise the
+  # data stay empty rather than repeating the sentence.
+  data_if_ready <- function(expr) tryCatch(expr, shiny.silent.error = function(e) NULL)
+
+  # Paired survival forms a ratio between two timepoints within one replicate,
+  # so it needs both a time column and a replicate column. Without either it
+  # says so; pairing rows by their order in the file would invent the pairs.
+  survival_refusal <- function(dat) {
+    tl <- survival_time_levels(dat)
+    if (is_blank_factor(dat$time_min)) {
+      return(paste("Paired survival compares a readout timepoint with a baseline, and this file has no time",
+                   "column. Choose another plot mode, or pick the time column in the column menus."))
+    }
+    if (length(tl) < 2) {
+      return(paste0("Paired survival needs two timepoints, and this data has only one (", tl[1] %||% "none",
+                    "). Choose another plot mode."))
+    }
+    if (role_is_none(column_mapping()$replicate)) {
+      return(paste("Paired survival pairs each baseline plate with the readout plate of the same replicate,",
+                   "and this file has no replicate column to pair them by. Choose another plot mode, or pick",
+                   "the replicate column in the column menus."))
+    }
+    NULL
+  }
 
   # CPS-3: every well the LOD rule touched, named. The on-screen banner does not
   # survive into a bundle, so this is what the manifest and the QC tab report.
   lod_report <- reactive({
     raw <- raw_data()
     mapping <- column_mapping()
-    vals <- suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+    roles <- mapped_roles(raw, mapping)
+    vals <- roles$cfu
     idx <- which(!is.na(vals) & vals <= 0)
     mode <- input$lod_mode %||% "exclude"
     sub_value <- lod_substituted_value(input$lod_value %||% LOD_DEFAULT, input$lod_rule %||% "lod")
@@ -4591,10 +5566,10 @@ server <- function(input, output, session) {
       n_substituted = if (identical(mode, "substitute") && !is.na(sub_value)) length(idx) else 0L,
       n_excluded = if (identical(mode, "substitute") && !is.na(sub_value)) 0L else length(idx),
       wells = if (length(idx) == 0) tibble() else tibble(
-        sample = as.character(raw[[mapping$sample]])[idx],
-        treatment = as.character(raw[[mapping$concentration]])[idx],
-        time = as.character(raw[[mapping$time]])[idx],
-        replicate = as.character(raw[[mapping$replicate]])[idx],
+        sample = roles$sample[idx],
+        treatment = roles$concentration[idx],
+        time = roles$time[idx],
+        replicate = roles$replicate[idx],
         reported_cfu = vals[idx],
         disposition = if (identical(mode, "substitute") && !is.na(sub_value))
           paste0("substituted at ", format(sub_value, scientific = FALSE)) else "excluded"
@@ -4603,7 +5578,8 @@ server <- function(input, output, session) {
   })
 
   output$data_status <- renderUI({
-    dat <- filtered_data()
+    dat <- data_if_ready(filtered_data())
+    if (is.null(dat)) return(NULL)
     rep_counts <- dat %>%
       group_by(sample, concentration_label, time_min) %>%
       summarise(n_reps = n_distinct(replicate), .groups = "drop")
@@ -4696,6 +5672,11 @@ server <- function(input, output, session) {
       }
     } else NULL
 
+    # How the file was read, beside the figure it produced as well as beside
+    # the file picker.
+    read_notes <- tryCatch(import_notes()$text, error = function(e) character(0))
+    read_tip <- if (length(read_notes) > 0) div(class = "lab-tip ok", paste(read_notes, collapse = " ")) else NULL
+
     div(
       class = "lab-overview",
       div(
@@ -4703,6 +5684,7 @@ server <- function(input, output, session) {
         div(class = "overview-title", "Visible experiment snapshot"),
         span(class = "source-chip", source_text)
       ),
+      read_tip,
       div(
         class = "metric-row",
         div(
@@ -4719,7 +5701,7 @@ server <- function(input, output, session) {
         ),
         div(
           class = "metric-card",
-          span(class = "metric-value", n_distinct(dat$concentration_label)),
+          span(class = "metric-value", if (is_blank_factor(dat$concentration_label)) 0 else n_distinct(dat$concentration_label)),
           span(class = "metric-label", "Treatments"),
           span(class = "metric-note", "Dose or condition groups")
         ),
@@ -4742,13 +5724,15 @@ server <- function(input, output, session) {
   })
 
   output$filter_ui <- renderUI({
-    dat <- cfu_data()
+    dat <- data_if_ready(cfu_data())
+    if (is.null(dat)) return(NULL)
+    # With no time column there is one unlabelled timepoint: nothing to choose,
+    # so no timepoint menu is offered and nothing is filtered on it.
+    no_time <- no_time_column()
     if (input$plot_mode == "survival") {
+      refusal <- survival_refusal(dat)
+      if (!is.null(refusal)) return(div(class = "lab-tip warn", refusal))
       tl <- survival_time_levels(dat)
-      if (length(tl) < 2) {
-        return(div(class = "lab-tip warn",
-                   "Survival needs at least two timepoints in the data."))
-      }
       return(tagList(
         selectizeInput("samples", "Samples to include", choices = levels(dat$sample),
                        selected = levels(dat$sample), multiple = TRUE),
@@ -4763,43 +5747,60 @@ server <- function(input, output, session) {
     if (input$plot_mode == "combined") {
       tagList(
         selectizeInput("samples", "Samples to include", choices = levels(dat$sample), selected = levels(dat$sample), multiple = TRUE),
-        selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
       )
     } else if (input$plot_mode == "sample_both") {
       tagList(
         selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
       )
     } else {
       tagList(
         selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        selectInput("single_time", "Timepoint", choices = levels(dat$time_min), selected = levels(dat$time_min)[1])
+        if (!no_time) selectInput("single_time", "Timepoint", choices = levels(dat$time_min), selected = levels(dat$time_min)[1])
       )
     }
   })
 
   output$control_ui <- renderUI({
-    dat <- cfu_data()
+    dat <- data_if_ready(cfu_data())
+    if (is.null(dat)) return(NULL)
+    # No treatment column, no control to choose.
+    if (no_treatment_column()) return(NULL)
     selectInput("control_concentration", "Control treatment", choices = levels(dat$concentration_label), selected = levels(dat$concentration_label)[1])
   })
 
   filtered_data <- reactive({
     dat <- cfu_data()
+    no_time <- no_time_column()
+    # A filter still holding the previous file's names is not ready, exactly
+    # like a stale column mapping: wait for the menus rather than report that
+    # no rows remain.
+    current <- function(picked, available) any(picked %in% available)
     if (input$plot_mode == "survival") {
-      req(input$samples)
+      refusal <- survival_refusal(dat)
+      validate(need(is.null(refusal), refusal))
+      req(input$samples, current(input$samples, levels(dat$sample)))
       # Both chosen timepoints must survive: they are the pairing inputs, not a
       # display filter.
       keep <- c(input$surv_baseline, input$surv_readout)
+      if (length(keep) > 0) req(current(keep, levels(dat$time_min)))
       return(dat %>% filter(sample %in% input$samples, as.character(time_min) %in% keep) %>% droplevels())
     }
     if (input$plot_mode == "combined") {
-      req(input$samples, input$times)
+      req(input$samples, current(input$samples, levels(dat$sample)))
+      if (no_time) return(dat %>% filter(sample %in% input$samples) %>% droplevels())
+      req(input$times, current(input$times, levels(dat$time_min)))
       dat %>% filter(sample %in% input$samples, time_min %in% input$times) %>% droplevels()
     } else if (input$plot_mode == "sample_both") {
-      req(input$single_sample, input$times)
+      req(input$single_sample, current(input$single_sample, levels(dat$sample)))
+      if (no_time) return(dat %>% filter(sample == input$single_sample) %>% droplevels())
+      req(input$times, current(input$times, levels(dat$time_min)))
       dat %>% filter(sample == input$single_sample, time_min %in% input$times) %>% droplevels()
     } else {
-      req(input$single_sample, input$single_time)
+      req(input$single_sample, current(input$single_sample, levels(dat$sample)))
+      if (no_time) return(dat %>% filter(sample == input$single_sample) %>% droplevels())
+      req(input$single_time, current(input$single_time, levels(dat$time_min)))
       dat %>% filter(sample == input$single_sample, time_min == input$single_time) %>% droplevels()
     }
   })
@@ -4811,18 +5812,22 @@ server <- function(input, output, session) {
   # figure rather than an error.
   survival_pairs <- reactive({
     if (!identical(input$plot_mode, "survival")) return(NULL)
+    # Read first: a file survival cannot be formed from says why here, before
+    # the wait for the two timepoint menus that will never appear.
+    dat <- filtered_data()
     req(input$surv_baseline, input$surv_readout)
     # Pair at the biological unit. pair_survival() collapses technical repeats
     # within a replicate label already; aggregating first is what makes that
     # label the BIOLOGICAL replicate when the user mapped a separate column.
-    pair_survival(aggregate_biological_replicates(filtered_data()),
+    pair_survival(aggregate_biological_replicates(dat),
                   input$surv_baseline, input$surv_readout)
   })
 
   survival_qc <- reactive({
     if (!identical(input$plot_mode, "survival")) return(NULL)
+    dat <- filtered_data()
     req(input$surv_baseline, input$surv_readout)
-    survival_pairing_qc(aggregate_biological_replicates(filtered_data()),
+    survival_pairing_qc(aggregate_biological_replicates(dat),
                         input$surv_baseline, input$surv_readout)
   })
 
@@ -5320,8 +6325,17 @@ server <- function(input, output, session) {
       app_git_sha = app_git_sha(),
       generated_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
       data_source = data_source_label(),
-      csv_format = attr(raw_data(), "csv_format") %||% "comma",
-      column_mapping = column_mapping(),
+      csv_format = if (identical(import_info()$source_kind, "excel")) "not a CSV (Excel workbook)"
+                   else attr(raw_data(), "csv_format") %||% "comma",
+      # How the file was read: layout, sheet, lines skipped, roles with no column.
+      import = import_record(import_info(), column_mapping()),
+      column_mapping = {
+        m <- column_mapping()
+        for (role in c("concentration", "time", "replicate")) {
+          if (role_is_none(m[[role]])) m[[role]] <- "(none in this file)"
+        }
+        m
+      },
       max_variance_ratio = max_variance_ratio(current_assumptions()),
       plot_mode = input$plot_mode,
       active_comparison = active_comparison(),
@@ -5404,6 +6418,10 @@ server <- function(input, output, session) {
       paste0("# App:       ", app_version_line()),
       paste0("# Generated: ", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
       "# This script rebuilds the visible figure from embedded filtered data, summary data, annotations, and plot settings.",
+      "#",
+      "# How the source file was read:",
+      paste0("#   Source:         ", gsub("[\r\n]+", " ", data_source_label())),
+      paste0("#   ", gsub("[\r\n]+", " ", import_record_lines(import_record(import_info(), column_mapping())))),
       "",
       "library(ggplot2)",
       "",
@@ -5413,6 +6431,10 @@ server <- function(input, output, session) {
       # read.csv() refuses outright; that must not stop the figure rebuilding.
       paste0("ann <- tryCatch(read.csv(text = ", ann_csv, ", check.names = FALSE), error = function(e) data.frame())"),
       "",
+      # A role the file has no column for is one EMPTY label, and read.csv()
+      # reads a column of nothing but empty cells back as NA.
+      "blank_if_all_na <- function(d) { for (nm in intersect(c('concentration_label', 'time_min'), names(d))) if (nrow(d) > 0 && all(is.na(d[[nm]]))) d[[nm]] <- ''; d }",
+      "dat <- blank_if_all_na(dat); sumdat <- blank_if_all_na(sumdat); ann <- blank_if_all_na(ann)",
       "for (nm in intersect(c('sample', 'concentration_label', 'time_min'), names(dat))) dat[[nm]] <- factor(dat[[nm]], levels = unique(dat[[nm]]))",
       "for (nm in intersect(c('sample', 'concentration_label', 'time_min'), names(sumdat))) sumdat[[nm]] <- factor(sumdat[[nm]], levels = unique(sumdat[[nm]]))",
       "if ('concentration_label' %in% names(ann)) ann$concentration_label <- factor(ann$concentration_label, levels = levels(sumdat$concentration_label))",
@@ -5442,6 +6464,7 @@ server <- function(input, output, session) {
       exported_function_source("survival_axis_label"),
       exported_function_source("survival_scale_labeller"),
       exported_function_source("resolve_auto_comparison"),
+      exported_function_source("is_blank_factor"),
       exported_function_source("annotation_key"),
       exported_function_source("apply_annotation_offsets"),
       exported_function_source("bar_key_columns"),
@@ -5767,12 +6790,16 @@ server <- function(input, output, session) {
           "CFU Plot Studio export bundle",
           paste0("App:     ", app_version_line()),
           paste0("Created: ", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
-          paste0("Source:  ", if (!is.null(input$file)) input$file$name else "bundled example data"),
+          paste0("Source:  ", if (identical(active_source(), "upload") && !is.null(input$file)) input$file$name else "bundled example data"),
           paste0("Figure:  ", format_figure_size(export_width(), export_height(), export_dpi())),
           paste0("Readout: ", if (is_survival_frame(plot_data()))
             paste0("paired survival, ", input$surv_readout, " relative to ", input$surv_baseline,
                    ", within each replicate")
             else "absolute CFU"),
+          "",
+          "HOW THE FILE WAS READ",
+          tryCatch(import_record_lines(import_record(import_info(), column_mapping())),
+                   error = function(e) "Not recorded."),
           "",
           "CONTENTS",
           made,

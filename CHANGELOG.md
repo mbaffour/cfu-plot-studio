@@ -6,6 +6,93 @@ Entries marked **STATISTICS CHANGE** alter numbers this app has previously produ
 Figures and p-values from a version before such a change are not comparable with figures
 and p-values from a version after it.
 
+## 0.4.1 — 2026-11-26
+
+Data loading that takes the sheet as it is kept. The app used to load only a long table
+with all five roles; anything else showed raw errors, mapped the missing roles to the
+first column, or said "No rows remain after filtering".
+
+What stays the same for a file 0.4.0 could load: the table read from it is the same,
+column for column, and the same column mapping gives the same data, statistics and
+figure (`tests/test_data_loading.R` compares against `git show a84b5a1:app.R`); the
+default figures are still byte-identical to 0.3.0. What differs is the DEFAULT mapping,
+and only where 0.4.0 fell back to the first column: a long file with no header that
+looks like a treatment, a time or a replicate now starts with that role set to *(none in
+this file)* instead of mapped to the first column, which changes n, the error bars and
+the tests relative to 0.4.0's default for that file. Choosing the old column in the menu
+gives the old result.
+
+### Added
+
+- **Wide tables.** A table with one column per sample (replicates as repeated column
+  names, as stacked blocks of rows under a restarting first column, or one row per
+  replicate with no first column) or with one row per sample and replicates in columns is
+  detected and reshaped to the long table before the column menus, which then show the
+  reshaped columns already assigned. A leading column is kept as the time when its header
+  looks like time, otherwise as the treatment. Blank cells are plates that were not
+  counted, never zeros. Detection is a rule on the headers and it leans towards long: a
+  header naming the measurement (CFU, count, colonies, titre) means long, as does a
+  column of sample names beside columns that are not a numbered set, or a text column
+  whose header says nothing. A table the rule cannot place stays long and asks for the
+  missing role; **Table layout** is the way in.
+- **Table layout** control: Detect automatically / Long (one row per plate) / Wide:
+  samples in columns / Wide: replicates in columns. It belongs to the data, so it is not
+  a plot setting, is in no preset or paper style, and goes back to automatic when a new
+  file is loaded.
+- **Excel.** `.xlsx` and `.xls` are read with the optional `readxl` package (added to
+  `OPTIONAL` in `run_app.R`): the first sheet by default, and a **Sheet** menu when the
+  workbook has more than one. The file picker accepts them.
+- **Title rows above the header** are skipped, in text files and in sheets. A title with
+  a comma in it (which splits into two cells and looks like a header) is recognised when
+  the next filled line looks like the real header and either a blank line separates
+  them or the title has fewer cells than the rows below.
+- **A banner** under the file picker and above the figure says how the file was read:
+  the sheet, the lines skipped, the wide layout and what it was reshaped into ("Read as a
+  wide table: 2 samples in columns, 3 replicates from repeated column names, 'Time
+  (min)' kept as a column. Change it under Table layout."), the blank cells left out, the
+  roles the file has no column for, and the columns that were not used.
+- **The same description in every bundle**: `analysis_manifest.json` (`import`), the
+  bundle `README.txt` ("HOW THE FILE WAS READ") and the header of `recreate_figure.R`
+  record the layout, the sheet, the lines skipped and the roles set to none.
+- `tests/test_data_loading.R` and `tests/fixtures/`.
+
+### Changed
+
+- **Treatment, time and replicate are optional.** Each menu has a *(none in this file)*
+  choice, and that is what the guess falls back to when no header matches — it used to
+  fall back to the first column, so a file of `Sample, CFU` had all three mapped to
+  `Sample`: one replicate per group, no error bars, no tests. Now, with no treatment
+  column the samples are compared directly (and the default "Treatment" x-axis title is
+  not drawn); with no time column there is one unlabelled timepoint and no facet strip,
+  timepoint menu or timepoint colour picker; with no replicate column each row is its own
+  replicate within its sample, treatment and time, numbered in file order and labelled
+  *technical replicates only*. The methods caption no longer names a test between
+  timepoints or treatments for a file that has no time or no treatment column.
+- The sample column falls back to the first column that is not numbers, and the CFU
+  column to the only numeric column no other role claimed. When neither can be told, the
+  menu asks ("Choose a column") instead of settling on the first column.
+- Paired survival says in a sentence when it cannot be formed: no time column, only one
+  timepoint, or no replicate column to pair baseline with readout by.
+- `phage`, `moi`, `antibiotic` and `drug` are recognised as treatment headers.
+- The bundle README names the bundled example data as the source when the example data
+  is what was plotted, even if a file was uploaded earlier in the session.
+
+### Fixed
+
+- **Raw errors when a new file replaced the loaded one.** The column menus held the old
+  file's names for a flush or more, and every output showed `Tibble columns must have
+  compatible sizes`. A mapping (or a sample/timepoint filter) that names something the
+  new table does not have is now "not ready", never an error, and `prep_cfu_data()`
+  refuses a mapping with a missing column in a plain sentence.
+- **A file that is not a CFU table** no longer says "No rows remain after filtering" or
+  draws a nonsense figure. It says which columns were found, what is needed and which
+  role could not be assigned; a CFU column with no positive numbers is named, with one of
+  its cells.
+- A zip or Excel file under a `.csv` name, an Excel file without `readxl`, an empty file
+  and UTF-16 "Unicode Text" each get one sentence instead of CSV garbage.
+- The legend text starter was empty for a figure coloured bar by bar (the key image was
+  right); it now lists every bar.
+
 ## 0.4.0 — 2026-11-09
 
 One style for the whole paper. No statistic, summary or plotted value changes, and

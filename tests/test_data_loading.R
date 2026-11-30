@@ -1236,7 +1236,7 @@ cat("\n-- B9. the version is 0.4.1 everywhere it lives --\n")
 ok("APP_VERSION", identical(APP_VERSION, "0.4.1"))
 ok("CITATION.cff", any(grepl("^version: \"0.4.1\"", readLines("CITATION.cff", warn = FALSE))))
 ok("README.md", any(grepl("Version 0.4.1", readLines("README.md", warn = FALSE), fixed = TRUE)))
-ok("CHANGELOG.md", any(grepl("^## 0\\.4\\.1 .* 2026-11-26", readLines("CHANGELOG.md", warn = FALSE))))
+ok("CHANGELOG.md", any(grepl("^## 0\\.4\\.1 .* 2026-11-30", readLines("CHANGELOG.md", warn = FALSE))))
 
 unlink(work, recursive = TRUE)
 if (file.exists("Rplots.pdf")) unlink("Rplots.pdf")

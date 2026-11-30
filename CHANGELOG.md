@@ -6,7 +6,7 @@ Entries marked **STATISTICS CHANGE** alter numbers this app has previously produ
 Figures and p-values from a version before such a change are not comparable with figures
 and p-values from a version after it.
 
-## 0.4.1 — 2026-11-26
+## 0.4.1 — 2026-11-30
 
 Data loading that takes the sheet as it is kept. The app used to load only a long table
 with all five roles; anything else showed raw errors, mapped the missing roles to the

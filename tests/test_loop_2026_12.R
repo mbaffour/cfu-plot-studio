@@ -518,5 +518,49 @@ ok("no menu names the timepoints of one experiment", !grepl("0 min vs 120 min", 
 launcher <- paste(readLines("run_app.R", warn = FALSE), collapse = "\n")
 ok("svglite, car and systemfonts are listed", grepl('"svglite"', launcher) && grepl("car +=", launcher) && grepl("systemfonts +=", launcher))
 
+# ===========================================================================
+cat("\n-- CFU-R1-01, 02, 03, 04, 08: checks added after the outside read --\n")
+# ===========================================================================
+# A wide decimal-comma sheet with repeated sample headers, one column holding TNTC.
+wide <- import_cfu_file(tmp_file(c("Time (min);EV;EV;gp75;gp75", "0;1,5E+08;2,5E+08;1,2E+08;TNTC", "60;4,1E+08;3.900.000;3,5E+05;2,9E+05")), "wide.csv")
+long <- wide$data; long$CFU <- suppressWarnings(as.numeric(long$CFU))
+ok("repeated headers: every cell of every column is read with its own mark",
+   near(sort(long$CFU[long$Sample == "EV"]) / sort(c(1.5e8, 2.5e8, 4.1e8, 3.9e6)), rep(1, 4)) &&
+     near(sort(long$CFU[long$Sample == "gp75"]) / sort(c(1.2e8, 3.5e5, 2.9e5)), rep(1, 3)), long$CFU)
+# Dunnett against a control in the middle of the dose order.
+for (adj in c("dunnettx", "none")) {
+  mid <- run_contrast(prep(grid3), "concentration_vs_control", "BH", "50", "global", adj)
+  g <- prep(grid3); cm <- function(s, tr, tm) mean(g$log10_cfu[g$sample == s & g$concentration_label == tr & g$time_min == tm])
+  ok(paste("a control that is not the first level keeps sign and size,", adj),
+     all(mid$denominator == "50") && setequal(mid$numerator, c("0", "100")) &&
+       near(mid$estimate, mapply(function(s, tr, tm) cm(s, tr, tm) - cm(s, "50", tm), as.character(mid$sample), mid$numerator, as.character(mid$time_min)), 1e-8))
+}
+blank <- tibble(Sample = "S", Treatment = rep(c("a", "b"), c(4, 3)), Time = 0, Replicate = c("1", "2", "3", "", "1", "2", "3"),
+                CFU = 10^c(8, 8.2, 8.1, 6, 5, 5.1, 5.2))
+drive(blank, MAP, list(plot_mode = "sample_time"), {
+  ok("a row with a blank replicate label is out of the bar, as it is out of the test",
+     near(current_summary()$mean_y[1], 8.1) && near(current_stats()$estimate_log10_difference, -3) && current_summary()$n[1] == 3)
+})
+surv <- list(plot_mode = "survival", comparison = "sample", surv_baseline = "0 min", surv_readout = "120 min", surv_scale = "log10", surv_match_replicates = TRUE)
+eval(bquote(drive(text3, MAP, surv, .(grab))))
+ok("matched replicates: the caption names a paired t-test", grepl("paired t-test on the log10 survival ratio; Benjamini", cap_sub$cap, fixed = TRUE) && !grepl("Welch", cap_sub$cap), cap_sub$cap)
+# Matching replicates across strains is a claim about one experiment. A preset
+# carries it; a paper style, or the next file, must not.
+matched <- function(html) grepl('id="surv_match_replicates"[^>]*checked', html)
+match_json <- tmp_file('{"settings":{"surv_match_replicates":true,"font_size":12}}', ".json")
+Sys.setenv(CFU_PAPER_STYLE = match_json)
+drive(text3, MAP, list(), {
+  session$flushReact(); applied <- last_applied_settings()
+  session$setInputs(plot_mode = "survival")
+  ok("a paper style is applied without ticking replicate matching", identical(applied$font_size, 12L) && is.null(applied$surv_match_replicates) && !matched(output$filter_ui$html))
+})
+Sys.setenv(CFU_PAPER_STYLE = file.path(tempdir(), "no_paper_style.json"))
+drive(text3, MAP, list(), {
+  session$setInputs(preset_file = list(datapath = match_json, name = "p.json"))
+  session$setInputs(file = list(datapath = tmp_csv(transform(text3, Sample = paste0(Sample, "x"))), name = "next.csv"))
+  session$setInputs(plot_mode = "survival")
+  ok("nor does a preset loaded for the previous file tick it for the next", !matched(output$filter_ui$html))
+})
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

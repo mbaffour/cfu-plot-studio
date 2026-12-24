@@ -328,7 +328,8 @@ like one set.
   time it starts; the line under the buttons names the file and when it was saved.
   A style is a style, so it leaves the settings that belong to one figure alone: the
   plot title, plot mode, y minimum, y maximum, survival baseline, survival readout and
-  the statistics shown. **Forget paper style** deletes the file after asking; nothing
+  the statistics shown. It never ticks replicate matching either, because that is a claim
+  about one experiment. **Forget paper style** deletes the file after asking; nothing
   else changes. The file has the shape of a plot preset, so it can also be loaded
   through **Load plot preset JSON**, which, as for any preset, applies everything.
 

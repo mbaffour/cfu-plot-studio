@@ -509,6 +509,7 @@ effective_statistics <- function(stats, stats_method = "welch") {
   } else if (grepl("^Wilcoxon", test)) "wilcoxon"
     else if (grepl("^Dunn", test)) "dunn"
     else if (grepl("^Student", test)) "student"
+    else if (grepl("^Paired", test)) "paired"
     else "welch"
   list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
 }
@@ -535,6 +536,8 @@ stats_caption <- function(stats_method, p_adjust) {
     "student" = "Student t-test on log10(CFU)",
     "wilcoxon" = "Wilcoxon rank-sum test on log10(CFU)",
     "dunn" = "Dunn's test on log10(CFU)",
+    # Not a menu choice: what matched replicates turn either t-test into.
+    "paired" = "paired t-test on log10(CFU)",
     "emmeans" = "linear model + emmeans on log10(CFU)",
     "emmeans_tukey" = "linear model + emmeans on log10(CFU), Tukey HSD post-hoc",
     "emmeans_dunnett" = "linear model + emmeans on log10(CFU), Dunnett post-hoc versus the control",
@@ -1953,6 +1956,7 @@ pairwise_family_note <- function(stats_method) {
     "emmeans" = "The Statistics tab reports unadjusted emmeans contrasts from THIS model, corrected by the app's own multiple-comparison setting.",
     "wilcoxon" = "The Statistics tab reports pairwise Wilcoxon rank-sum tests, corrected across that family. They are the nonparametric partner of this omnibus test, not a Dunn post-hoc.",
     "dunn" = "The Statistics tab reports Dunn's test, the rank-based post-hoc of a Kruskal-Wallis test. Its ranks are pooled within each panel, while the omnibus above ranks every group in the figure together, so the two do not share one ranking unless there is a single panel.",
+    "paired" = "The Statistics tab is an INDEPENDENT family of paired t-tests on matched replicates, not a post-hoc of this table, which does not use the matching. Its correction is applied across that family alone.",
     "The Statistics tab is an INDEPENDENT family of two-sample t-tests, not a post-hoc of this table. Its correction is applied across that family alone, and a non-significant omnibus does not gate it."
   )
 }
@@ -5396,6 +5400,11 @@ server <- function(input, output, session) {
   # Read isolated, and an entry is dropped as soon as its input shows it, so the
   # user's later choices stand.
   pending_settings <- reactiveVal(list())
+  # Replicate matching is a claim about the file it was made for, not the next.
+  observeEvent(input$file, {
+    p <- pending_settings()
+    pending_settings(p[setdiff(names(p), "surv_match_replicates")])
+  }, priority = 20)
   observe({
     p <- pending_settings()
     ids <- intersect(names(p), rebuilt_setting_ids)
@@ -5780,7 +5789,9 @@ server <- function(input, output, session) {
     }
     settings <- settings_from_json(style)
     applied <- if (is.null(settings)) NULL else tryCatch(
-      apply_preset_settings(settings, session, skip = unname(figure_specific_setting_ids)),
+      # Matching replicates is a claim about how one experiment was run, and it
+      # moves the p values: never switched on by a style.
+      apply_preset_settings(settings, session, skip = c(unname(figure_specific_setting_ids), "surv_match_replicates")),
       error = function(e) NULL)
     if (is.null(applied)) {
       paper_style_status(paste0("Paper style at ", path, " is damaged or is not a paper style; the app defaults are in use. ",

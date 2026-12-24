@@ -22,7 +22,12 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   plates per culture the bar moves too: means of 8, 6 and 6 were drawn at 7.50 and are now drawn at
   6.67, the value the test uses. In `summary.csv` `n` is the number of cultures, the
   `arithmetic_*` columns are taken over cultures, and `n_technical_measurements` is added. Points on the
-  figure are still every plate. Files with one row per replicate do not change.
+  figure are still every plate. A file with one labelled row per replicate does not change.
+- **Numbers change: rows with a blank biological replicate label.** The tests have left them
+  out since 0.2.0; the bar, its error bar, n and the Summary table now do too, also in a file that
+  otherwise has one row per replicate. Example: log10 values 8.0, 8.2 and 8.1 with labels and 6.0
+  without were drawn at 7.58 with n = 4 and are now drawn at 8.10 with n = 3. The row is still a
+  point, and the caption counts it.
 - **Numbers change: files whose decimal mark does not match their delimiter.** The decimal mark
   was assumed from the delimiter and the other mark deleted, so `1.5E+08` in a semicolon file, and
   `1,5E+08` in a tab file or quoted in a comma file, all loaded as 1.5e9, and `7.91e+07` as 7.91e9, with
@@ -44,7 +49,8 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   ran.** They named the selected one: Tukey on a survival figure where Welch ran, Dunnett
   where it does not apply, a Welch test with one sample, "BH-adjusted" with no correction.
   The IQR caption no longer claims a median, the LOD/2 caption no longer says the well sits
-  at the LOD, and a rank test on a survival figure is no longer called paired.
+  at the LOD, a rank test on a survival figure is no longer called paired, and a paired one is no longer
+  called a Welch test.
 - **All treatment pairs** no longer replaces the figure with "n < m" when a strain has one treatment.
 - **A `Time (h)` column is labelled in h**, not min. The unit is read from the header until
   you type one; the banner says which unit is in force.

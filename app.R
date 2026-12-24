@@ -370,6 +370,20 @@ plot_settings_payload <- function(input, sample_palette = NULL, time_palette = N
   )
 }
 
+# The settings inside a preset or paper style as read_json() returns it, or NULL
+# when the file is valid JSON that is not one: a bare number, a list of numbers,
+# or an object with nothing this app knows. Reading `$settings` off the first
+# two used to end the session, and at start-up the app with it.
+settings_from_json <- function(x) {
+  named <- function(v) is.list(v) && length(v) > 0 && !is.null(names(v)) && !is.data.frame(v)
+  if (!named(x)) return(NULL)
+  settings <- if ("settings" %in% names(x)) x$settings else x
+  known <- c(plot_setting_ids, "bar_palette", "sample_palette", "time_palette",
+             "sample_color_1", "sample_color_2", "time_color_1", "time_color_2")
+  if (!named(settings) || !any(names(settings) %in% known)) return(NULL)
+  settings
+}
+
 # Where the paper style lives: paper_style.json beside app.R (shiny::runApp and
 # run_app.R both run the app with the app folder as the working directory), or
 # wherever CFU_PAPER_STYLE points. Read at call time so the variable can be set
@@ -1158,6 +1172,38 @@ ROLE_CANDIDATES <- list(
 quote_names <- function(x) paste0("'", x, "'", collapse = ", ")
 
 count_phrase <- function(n, one, many = paste0(one, "s")) paste(n, if (n == 1) one else many)
+
+# The unit a time column's header names: "Time (h)", "Time_min", "Hours",
+# "Timepoint [days]". NULL when it names none. Only a unit standing on its own
+# counts; the "s" of "Times" does not.
+time_header_unit <- function(header) {
+  if (role_is_none(header)) return(NULL)
+  words <- strsplit(tolower(gsub("([a-z])([A-Z])", "\\1 \\2", header)), "[^a-z]+")[[1]]
+  words <- words[nzchar(words)]
+  units <- list(h = c("h", "hr", "hrs", "hour", "hours"), min = c("min", "mins", "minute", "minutes"),
+                s = c("s", "sec", "secs", "second", "seconds"), d = c("d", "day", "days"))
+  hit <- names(units)[vapply(units, function(u) any(words %in% u), logical(1))]
+  if (length(hit) == 1) hit else NULL
+}
+
+# What the banner says about the unit on the timepoint labels, or NULL. `used`
+# is the unit in force, `append` whether it is written on the labels.
+time_unit_sentence <- function(header, times, used, append = TRUE) {
+  numeric_times <- any(!is.na(times)) && all(!is.na(suppressWarnings(as.numeric(as.character(times[!is.na(times)])))))
+  if (role_is_none(header) || !isTRUE(append) || !numeric_times || !nzchar(trimws(used %||% ""))) return(NULL)
+  used <- trimws(used)
+  named <- time_header_unit(header)
+  if (is.null(named)) {
+    return(paste0("The header '", header, "' names no unit; times are labelled in ", used,
+                  ". Change it under Time unit suffix."))
+  }
+  if (identical(time_header_unit(used) %||% used, named)) {
+    if (identical(named, "min")) return(NULL)
+    return(paste0("Times are labelled in ", used, ", read from the header '", header, "'."))
+  }
+  paste0("Check the time unit: the header says '", header, "' but times are labelled in ", used,
+         ". Change it under Time unit suffix.")
+}
 
 # What the first bytes say the file is, whatever it is called. An .xlsx is a
 # zip archive and an .xls an OLE container; read as text, either is garbage.
@@ -2622,11 +2668,11 @@ survival_scale_labeller <- function(surv_scale) {
     # format() pads a vector to a common width, so each tick is formatted alone.
     "fold" = function(x) vapply(x, function(v) {
       if (!is.finite(v)) return("")
-      paste0(format(10^v, drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "x")
+      paste0(format(signif(10^v, 3), drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "x")
     }, character(1)),
     "percent" = function(x) vapply(x, function(v) {
       if (!is.finite(v)) return("")
-      paste0(format(100 * 10^v, drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "%")
+      paste0(format(signif(100 * 10^v, 3), drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "%")
     }, character(1)),
     waiver()
   )
@@ -3181,13 +3227,23 @@ bar_keys <- function(dat, plot_mode) {
   do.call(paste, c(parts, list(sep = " · ")))
 }
 
-# Input id for one bar's colour picker. make.names keeps the id valid for any
-# sample or treatment label the user's CSV happens to contain.
-bar_color_input_id <- function(key) paste0("barcol_", make.names(key))
+# A name as part of an input id. make.names keeps the id valid for any label
+# the user's CSV happens to contain, but it is not one to one: "MG1655+",
+# "MG1655-" and "MG1655 " all become "MG1655.", so the +/- strains shared one
+# picker. When make.names had to change the name, its bytes are appended.
+input_id_name <- function(name) {
+  name <- as.character(name)
+  safe <- make.names(name)
+  bytes <- vapply(name, function(n) paste(charToRaw(enc2utf8(n)), collapse = ""), character(1), USE.NAMES = FALSE)
+  ifelse(safe == name, safe, paste0(safe, "_x", bytes))
+}
+
+# Input id for one bar's colour picker.
+bar_color_input_id <- function(key) paste0("barcol_", input_id_name(key))
 
 # Input ids of the per-name sample and timepoint colour pickers.
-sample_colour_input_id <- function(name) paste0("samplecol_", make.names(name))
-time_colour_input_id <- function(name) paste0("timecol_", make.names(name))
+sample_colour_input_id <- function(name) paste0("samplecol_", input_id_name(name))
+time_colour_input_id <- function(name) paste0("timecol_", input_id_name(name))
 colour_input_id <- function(kind, name) {
   if (identical(kind, "times")) time_colour_input_id(name) else sample_colour_input_id(name)
 }
@@ -4695,7 +4751,7 @@ ui <- fluidPage(
         "plot_mode", "Plot mode",
         choices = c(
           "Combined samples, faceted by time" = "combined",
-          "One sample, both timepoints" = "sample_both",
+          "One sample, all timepoints" = "sample_both",
           "One sample, one timepoint" = "sample_time",
           "Paired survival (readout vs baseline)" = "survival"
         )
@@ -4705,7 +4761,7 @@ ui <- fluidPage(
         "Auto for selected plot" = "auto",
         "Survival vs no change (paired)" = "survival_vs_zero",
         "Sample/vector comparison" = "sample",
-        "0 min vs 120 min" = "time",
+        "Between timepoints" = "time",
         "Each treatment vs control" = "concentration_vs_control",
         "All treatment pairs" = "concentration_all",
         "None" = "none"
@@ -5131,6 +5187,8 @@ server <- function(input, output, session) {
     unused <- setdiff(names(res$data), used)
     list(ok = TRUE, text = c(
       import_sentences(res$info, mapping),
+      if (!role_is_none(mapping$time)) time_unit_sentence(
+        mapping$time, res$data[[mapping$time]], time_unit_used(), isTRUE(input$append_time_unit)),
       if (length(unused) > 0 && length(roles_set_to_none(mapping)) > 0)
         paste0("Not used: ", quote_names(unused), ".")
     ))
@@ -5454,8 +5512,17 @@ server <- function(input, output, session) {
       }
     )
     if (is.null(preset)) return()
-    settings <- preset$settings %||% preset
-    last_applied_settings(apply_preset_settings(settings, session))
+    settings <- settings_from_json(preset)
+    if (is.null(settings)) {
+      showNotification("That file holds no CFU Plot Studio settings, so nothing was applied.", type = "error", duration = 8)
+      return()
+    }
+    applied <- tryCatch(apply_preset_settings(settings, session), error = function(e) e)
+    if (inherits(applied, "error")) {
+      showNotification(paste0("The preset could not be applied: ", conditionMessage(applied)), type = "error", duration = 10)
+      return()
+    }
+    last_applied_settings(applied)
     showNotification("Plot preset loaded.", type = "message")
   })
 
@@ -5483,8 +5550,15 @@ server <- function(input, output, session) {
       paper_style_status(paste0("Paper style at ", path, " could not be read; nothing was applied."))
       return(invisible(NULL))
     }
-    settings <- style$settings %||% style
-    applied <- apply_preset_settings(settings, session, skip = unname(figure_specific_setting_ids))
+    settings <- settings_from_json(style)
+    applied <- if (is.null(settings)) NULL else tryCatch(
+      apply_preset_settings(settings, session, skip = unname(figure_specific_setting_ids)),
+      error = function(e) NULL)
+    if (is.null(applied)) {
+      paper_style_status(paste0("Paper style at ", path, " is damaged or is not a paper style; the app defaults are in use. ",
+                                "Save as paper style replaces it."))
+      return(invisible(NULL))
+    }
     last_applied_settings(applied)
     paper_style_status(paste0("Paper style: ", path, ", saved ", style$created_at %||% "at an unknown time"))
     invisible(applied)
@@ -5870,6 +5944,39 @@ server <- function(input, output, session) {
     )
   })
 
+  # The unit on the timepoint labels. While the box still holds what the app
+  # itself put there, the unit named in the time column's header wins; a unit
+  # the user (or a preset) typed is never overridden. `pending` covers the
+  # moment between asking the page to change the box and the box changing.
+  unit_state <- reactiveValues(auto = "min", pending = NULL)
+  # "min" when the header names no unit; NULL while the columns are not mapped.
+  header_unit <- reactive({
+    m <- tryCatch(column_mapping(), error = function(e) NULL)
+    if (is.null(m)) NULL else time_header_unit(m$time) %||% "min"
+  })
+  time_unit_used <- reactive({
+    typed <- input$time_unit %||% "min"
+    if (!is.null(unit_state$pending)) unit_state$pending
+    else if (identical(typed, unit_state$auto)) header_unit() %||% typed
+    else typed
+  })
+  observeEvent(header_unit(), {
+    typed <- input$time_unit %||% "min"
+    if (is.null(unit_state$pending) && !identical(typed, unit_state$auto)) return()
+    if (identical(typed, header_unit())) {
+      unit_state$pending <- NULL
+      unit_state$auto <- typed
+      return()
+    }
+    unit_state$pending <- header_unit()
+    updateTextInput(session, "time_unit", value = header_unit())
+  }, priority = 5)
+  observeEvent(input$time_unit, {
+    if (is.null(unit_state$pending)) return()
+    if (identical(input$time_unit, unit_state$pending)) unit_state$auto <- unit_state$pending
+    unit_state$pending <- NULL
+  }, ignoreInit = TRUE, priority = 5)
+
   cfu_data <- reactive({
     raw <- raw_data()
     mapping <- column_mapping()
@@ -5877,7 +5984,7 @@ server <- function(input, output, session) {
       raw,
       mapping,
       treatment_unit = input$treatment_unit %||% "",
-      time_unit = input$time_unit %||% "min",
+      time_unit = time_unit_used(),
       append_treatment_unit = isTRUE(input$append_treatment_unit),
       append_time_unit = isTRUE(input$append_time_unit),
       lod_mode = input$lod_mode %||% "exclude",
@@ -7180,7 +7287,8 @@ server <- function(input, output, session) {
         add("recreate_figure.R", "Standalone script that rebuilds this figure from embedded data.",
             function(f) writeLines(reproducible_script(), f))
         add("plot_preset.json", "Every plot setting, reloadable from the sidebar.",
-            function(f) writeLines(jsonlite::toJSON(plot_settings_payload(input), pretty = TRUE,
+            function(f) writeLines(jsonlite::toJSON(plot_settings_payload(input, colour_registry()$samples,
+                                                                          colour_registry()$times), pretty = TRUE,
                                                     auto_unbox = TRUE, null = "null"), f))
         add("analysis_manifest.json", "What was loaded, what was filtered, and how the figure was made.",
             function(f) writeLines(jsonlite::toJSON(manifest_payload(), pretty = TRUE,

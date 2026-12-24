@@ -210,7 +210,7 @@ for (dn in c("numeric", "text", "gap")) {
         lay <- b$layout$layout
         lab_panel <- if (pm == "combined") lay$PANEL[match(as.character(an$time_min), as.character(lay$time_min))] else rep(lay$PANEL[1], nrow(an))
         on_bar <- mapply(function(pn, x) any(bars$PANEL == pn & abs((bars$xmin + bars$xmax) / 2 - x) < 1e-6), lab_panel, an$x_pos)
-        if (!all(on_bar)) problems <- c(problems, paste(tag, "label is not over a bar"))
+        if (!isTRUE(all(on_bar))) problems <- c(problems, paste(tag, "label is not over a bar"))
         if (nrow(lay) != (if (pm == "combined") 2 else 1)) problems <- c(problems, paste(tag, "extra panel"))
       }
     }
@@ -293,6 +293,67 @@ ok("the strains that can be tested are", is.data.frame(r) && nrow(r) == 6 && all
 alone <- text3[(text3$Sample == "A" & text3$Treatment == "none") | (text3$Sample == "B" & text3$Treatment != "none" & text3$Treatment != "ATc - low"), ]
 r <- tryCatch(run_groupwise_t_tests(prep(alone), "concentration_all", "BH", "global", "none", "welch"), error = function(e) list(message = conditionMessage(e)))
 ok("nothing to pair at all is a sentence, not an error", grepl("no treatment pair to test", r$message[1]), r$message[1])
+
+# ===========================================================================
+cat("\n-- CFU-R1-05: the time unit in the column header --\n")
+# ===========================================================================
+heads <- list("Time (h)" = "h", "Time_h" = "h", "Hours" = "h", "Time [min]" = "min", "Minutes" = "min", "Timepoint (days)" = "d",
+              "TimeHours" = "h", "Time" = NULL, "Times" = NULL, "Timepoint" = NULL, "Strain" = NULL)
+got <- lapply(names(heads), time_header_unit)
+ok("units are read from the headers that name one, and only from those", identical(got, unname(heads)), names(heads)[!mapply(identical, got, unname(heads))])
+timed <- function(head) { d <- grid3[grid3$Sample != "C", ]; d$Time <- d$Time / 5; names(d)[names(d) == "Time"] <- head; d }
+drive(timed("Time (h)"), modifyList(MAP, list(col_time = "Time (h)")), list(), {
+  ok("'Time (h)' is labelled in h", identical(levels(cfu_data()$time_min), c("0 h", "24 h")), levels(cfu_data()$time_min))
+  ok("and the banner says so", any(grepl("labelled in h, read from the header 'Time (h)'", import_notes()$text, fixed = TRUE)), import_notes()$text)
+  session$setInputs(time_unit = "h")
+  ok("still h once the box shows it", identical(levels(cfu_data()$time_min), c("0 h", "24 h")))
+  session$setInputs(time_unit = "hours")
+  ok("a unit typed afterwards wins", identical(levels(cfu_data()$time_min), c("0 hours", "24 hours")))
+  session$setInputs(time_unit = "min")
+  ok("even one that contradicts the header, with a note", identical(levels(cfu_data()$time_min), c("0 min", "24 min")) &&
+       any(grepl("Check the time unit", import_notes()$text)), import_notes()$text)
+})
+drive(timed("Time (h)"), modifyList(MAP, list(col_time = "Time (h)")), list(time_unit = "days"), {
+  ok("a unit typed before the upload is never overridden", identical(levels(cfu_data()$time_min), c("0 days", "24 days")))
+})
+drive(timed("Time"), MAP, list(), {
+  ok("a header with no unit keeps min and says it was assumed", identical(levels(cfu_data()$time_min)[2], "24 min") &&
+       any(grepl("names no unit; times are labelled in min", import_notes()$text)))
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-07: one picker per strain, whatever its punctuation --\n")
+# ===========================================================================
+clash <- c("MG1655+", "MG1655-", "MG1655 ", "MG1655.", "WT", "\u0394lacZ", "\u0394lacY")
+for (f in c("sample_colour_input_id", "time_colour_input_id", "bar_color_input_id")) {
+  ids <- get(f)(clash)
+  ok(paste(f, "gives every name its own valid id"), !any(duplicated(ids)) && all(make.names(ids) == ids), ids)
+}
+ok("a plain name keeps the id it had", identical(sample_colour_input_id("WT"), "samplecol_WT"))
+pm <- grid3; pm$Sample <- c(A = "MG1655+", B = "MG1655-", C = "WT")[pm$Sample]
+drive(pm, MAP, list(), {
+  do.call(session$setInputs, setNames(list("#123456"), sample_colour_input_id("MG1655-")))
+  m <- key_mapping()$values
+  ok("recolouring MG1655- recolours MG1655- in the figure and its key",
+     toupper(m[["MG1655-"]]) == "#123456" && toupper(m[["MG1655+"]]) != "#123456" && grepl("MG1655- \\(", legend_text()))
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-09: JSON that is not a preset --\n")
+# ===========================================================================
+json <- function(txt) jsonlite::read_json(tmp_file(txt, ".json"), simplifyVector = TRUE)
+for (txt in c("[1,2,3]", "42", "{}", '"text"', '{"settings":[1]}', '{"settings":3}', '[{"a":1}]', '{"other":1}'))
+  check(paste(txt, "is refused"), is.null(settings_from_json(json(txt))))
+check("a preset, and a bare settings object, are accepted",
+      identical(settings_from_json(json('{"settings":{"font_size":12}}'))$font_size, 12L) && identical(settings_from_json(json('{"font_size":12}'))$font_size, 12L))
+drive(grid3, MAP, list(), {
+  for (txt in c("[1,2,3]", "42")) session$setInputs(preset_file = list(datapath = tmp_file(txt, ".json"), name = "x.json"))
+  ok("loading one leaves the session and the figure alone", inherits(current_plot(), "ggplot") && is.null(last_applied_settings()))
+})
+Sys.setenv(CFU_PAPER_STYLE = tmp_file("[1,2,3]", ".json"))
+r <- tryCatch({ shiny::testServer(app, { session$flushReact(); session$elapse(10); bad_status <<- paper_style_status() }); TRUE }, error = function(e) conditionMessage(e))
+ok("a damaged paper style no longer stops the app at start", isTRUE(r) && grepl("damaged", bad_status), c(r, bad_status))
+Sys.setenv(CFU_PAPER_STYLE = file.path(tempdir(), "no_paper_style.json"))
 
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

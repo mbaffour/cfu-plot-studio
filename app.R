@@ -494,6 +494,13 @@ emmeans_adjust_for <- function(m) {
   switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "emmeans_sidak" = "sidak", "none")
 }
 
+# Why Dunn's test leaves a two-group panel alone. With two groups its pooled ranks
+# are the Wilcoxon ranks, but its normal approximation puts full separation at
+# n = 3 at p = 0.0495, where the exact p is 0.1.
+DUNN_NEEDS_THREE <- paste(
+  "Dunn's test compares groups after a Kruskal-Wallis test, so it needs three or more groups in the panel;",
+  "this one has fewer. Use the Wilcoxon rank-sum test, which is exact for two groups.")
+
 # What the statistics table in front of the figure actually is, read off the
 # table: the caption, the default subtitle and the notes name this, not the menu
 # choice. The two differ when a survival figure is asked for an emmeans method
@@ -501,7 +508,10 @@ emmeans_adjust_for <- function(m) {
 # defined there), and when no test could run at all. NULL means "not known":
 # the caption then falls back on the settings, as an older script expects.
 effective_statistics <- function(stats, stats_method = "welch") {
-  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none")
+  # `note` is what the caption adds when Dunn's test had panels it cannot test.
+  untested <- if (is.data.frame(stats) && "message" %in% names(stats)) sum(stats$message %in% DUNN_NEEDS_THREE) else 0
+  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none",
+               note = if (untested > 0) "Dunn's test needs three or more groups in a panel")
   if (!is.data.frame(stats) || nrow(stats) == 0 || !"p.value" %in% names(stats)) return(none)
   if (!any(is.finite(stats$p.value))) return(none)
   test <- as.character(stats[["test"]][1] %||% "")
@@ -513,7 +523,8 @@ effective_statistics <- function(stats, stats_method = "welch") {
     else if (grepl("^Student", test)) "student"
     else if (grepl("^Paired", test)) "paired"
     else "welch"
-  list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
+  list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"),
+       note = if (untested > 0) "panels with two groups are not tested")
 }
 
 DEFAULT_SUBTITLE <- "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"
@@ -537,7 +548,7 @@ stats_caption <- function(stats_method, p_adjust) {
     "welch" = "Welch t-test on log10(CFU)",
     "student" = "Student t-test on log10(CFU)",
     "wilcoxon" = "Wilcoxon rank-sum test on log10(CFU)",
-    "dunn" = "Dunn's test on log10(CFU)",
+    "dunn" = "Dunn's test (normal approximation) on log10(CFU)",
     # Not a menu choice: what matched replicates turn either t-test into.
     "paired" = "paired t-test on log10(CFU)",
     "emmeans" = "linear model + emmeans on log10(CFU)",
@@ -2239,11 +2250,12 @@ run_dunn_test <- function(pooled, group_col, level_a, level_b) {
   if (length(a) < 2 || length(b) < 2) {
     return(empty_two_group_result(a, b, "Each group needs at least two replicates for a test."))
   }
+  k <- length(unique(g))
+  if (k < 3) return(empty_two_group_result(a, b, DUNN_NEEDS_THREE))
   rk <- rank(v); N <- length(v); ties <- as.numeric(table(v))
   s2 <- (N * (N + 1) / 12 - sum(ties^3 - ties) / (12 * (N - 1))) * (1 / length(a) + 1 / length(b))
   if (!is.finite(s2) || s2 <= 0) return(empty_two_group_result(a, b, "Every value is the same, so no rank test is defined."))
   z <- (mean(rk[g == level_a]) - mean(rk[g == level_b])) / sqrt(s2)
-  k <- length(unique(g))
   tibble(
     n_a = length(a), n_b = length(b),
     p.value = 2 * stats::pnorm(-abs(z)), statistic = z, parameter = NA_real_,
@@ -2251,7 +2263,8 @@ run_dunn_test <- function(pooled, group_col, level_a, level_b) {
     # The difference of the drawn means; a rank test defines no interval for it.
     estimate = mean(a) - mean(b), conf.low = NA_real_, conf.high = NA_real_,
     hedges_g = hedges_g(a, b), stderr = NA_real_,
-    message = paste0("Ranks pooled over the ", k, " groups of this panel; normal approximation.")
+    message = paste0("Ranks pooled over the ", k, " groups of this panel; the p value is a normal approximation",
+                     if (min(length(a), length(b)) < 5) ", rough with fewer than five replicates per group: confirm one near 0.05 another way" else "", ".")
   )
 }
 
@@ -3687,7 +3700,8 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       !(resolved_cmp %in% c("concentration_vs_control", "concentration_all") && no_treatment)
     if (stats_ran && !is.null(stats_run) && !isTRUE(stats_run$ran)) {
       stats_ran <- FALSE
-      caption_parts <- c(caption_parts, "no statistical test could be run on these groups")
+      caption_parts <- c(caption_parts, if (is.null(stats_run$note)) "no statistical test could be run on these groups"
+                                        else paste0("no statistical test was run: ", stats_run$note))
     }
     if (stats_ran) {
       ran_method <- stats_run$stats_method %||% input$stats_method
@@ -3708,7 +3722,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
         sub("on log10(CFU)", "on the log10 survival ratio", stats_caption(ran_method, ran_adjust), fixed = TRUE)
       } else {
         stats_caption(ran_method, ran_adjust)
-      })
+      }, stats_run$note)
       # When more pairs were tested than the plot can annotate, the figure must
       # say which pair its stars refer to.
       if (identical(resolved_cmp, "sample") && nlevels(droplevels(dat$sample)) > 2) {
@@ -4937,8 +4951,8 @@ ui <- fluidPage(
         "input.plot_mode == 'survival' && (input.stats_method || '').indexOf('emmeans') == 0",
         helpText("Linear-model tests are not available on a survival readout: survival vs no change is a one-sample t-test and the other comparisons run as Welch t-tests. The caption and the Statistics tab name the test that ran.")
       ),
-      helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
-      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row. Dunn's test pools the ranks of every group in a panel, so with three or more groups it can."),
+      helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. Tukey HSD is defined for all pairs: for Each treatment vs control, emmeans applies Sidak's correction in its place, and the caption names Sidak. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
+      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row. Dunn's test pools the ranks of every group in a panel. It needs three or more groups, where it can reach 0.05 at n=3, and it leaves a panel with two groups untested. Its p value is a normal approximation, rough at small n."),
       selectInput("p_adjust", "Multiple-comparison correction", choices = c("BH", "holm", "bonferroni", "none"), selected = "BH"),
       selectInput("p_adjust_scope", "Correction scope", choices = c(
         "Across current table" = "global",

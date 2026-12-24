@@ -491,7 +491,7 @@ ok("against the control the ranks are still pooled over every group", near(sort(
      near(vs$q.value, p.adjust(vs$p.value, "holm")))
 ok("the omnibus beside it is Kruskal-Wallis", near(run_anova(dd, "dunn")$statistic, signif(unname(kruskal.test(v ~ g, dunn)$statistic), 4)))
 eval(bquote(drive(text3, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), .(grab))))
-ok("and the caption names it", grepl("Dunn's test on log10(CFU); Benjamini-Hochberg", cap_sub$cap, fixed = TRUE), cap_sub$cap)
+ok("and the caption names it", grepl("Dunn's test (normal approximation) on log10(CFU); Benjamini-Hochberg", cap_sub$cap, fixed = TRUE), cap_sub$cap)
 
 # ===========================================================================
 cat("\n-- CFU-R1-22, 23, 24: counts below the LOD, tick labels, alt text --\n")
@@ -620,6 +620,36 @@ ok("and so does the figure the exported script draws", {
   got <- if (file.exists(file.path(dir, "labels.txt"))) paste(readLines(file.path(dir, "labels.txt")), collapse = " ") else ""
   grepl("Sidak", got) && !grepl("Tukey", got)
 })
+
+# ===========================================================================
+cat("\n-- CFU-V1-06: Dunn's test needs three groups --\n")
+# ===========================================================================
+six <- c(7, 7.2, 6.85, 6.6, 6.8, 6.45)
+two_groups <- function(v) prep(tibble(Sample = "A", Time = 0, Treatment = rep(c("ctl", "trt"), each = 3), Replicate = rep(1:3, 2), CFU = 10^v))
+orders <- utils::combn(6, 3, simplify = FALSE)
+starred <- vapply(orders, function(i) {
+  r <- run_groupwise_t_tests(two_groups(c(sort(six)[i], sort(six)[-i])), "concentration_vs_control", "none", "global", "ctl", "dunn")
+  any(is.finite(r$p.value)) || !grepl("three or more groups", r$message) || !grepl("Wilcoxon", r$message)
+}, logical(1))
+ok("3 versus 3: none of the 20 orderings is tested, and the row says what to use", length(starred) == 20 && !any(starred))
+ok("Wilcoxon on the same data gives the exact p, 0.1", near(run_groupwise_t_tests(two_groups(c(1, 2, 3, 4, 5, 6)), "concentration_vs_control", "none", "global", "ctl", "wilcoxon")$p.value, 0.1))
+pair_only <- grid3[grid3$Treatment != "100" & grid3$Time == 120 & grid3$Sample == "C", ]
+eval(bquote(drive(pair_only, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), {
+  .(grab)
+  ok("the figure carries no star", nrow(current_annotation()) == 0, nrow(current_annotation()))
+})))
+ok("the caption says no test ran and why", grepl("no statistical test was run: Dunn's test needs three or more groups in a panel", cap_sub$cap, fixed = TRUE) &&
+     !grepl("correction", cap_sub$cap) && is.null(cap_sub$sub), unlist(cap_sub))
+uneven_panels <- grid3[grid3$Time == 120 & !(grid3$Sample == "A" & grid3$Treatment == "100"), ]
+eval(bquote(drive(uneven_panels, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), {
+  .(grab)
+  s <- current_stats(); a <- s[s$sample == "A", ]; b <- s[s$sample != "A", ]
+  ok("a panel with three groups is tested beside one with two, and corrected on its own", all(is.na(a$p.value)) && all(is.finite(b$p.value)) &&
+       near(b$q.value, p.adjust(b$p.value, "BH")))
+})))
+ok("and the caption says the two-group panel is untested", grepl("Dunn's test (normal approximation) on log10(CFU)", cap_sub$cap, fixed = TRUE) &&
+     grepl("panels with two groups are not tested", cap_sub$cap), cap_sub$cap)
+ok("a small-n row says the p value is an approximation", all(grepl("normal approximation, rough with fewer than five", dt$message)), dt$message)
 
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

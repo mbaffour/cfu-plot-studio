@@ -2184,6 +2184,8 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
       sub <- dat %>% filter(sample == strata$sample[i], time_min == strata$time_min[i])
       levs <- levels(droplevels(sub$concentration_label))
+      # A strain plated with one treatment has no pair to test; the others do.
+      if (length(levs) < 2) return(NULL)
       pairs <- combn(levs, 2, simplify = FALSE)
       bind_rows(lapply(seq_along(pairs), function(k) {
         pair <- pairs[[k]]
@@ -2202,6 +2204,9 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
           )
       }))
     }))
+    if (nrow(out) == 0) {
+      return(tibble(message = "No sample has two treatments at the same timepoint, so there is no treatment pair to test."))
+    }
   } else {
     return(tibble())
   }
@@ -2342,6 +2347,37 @@ run_survival_stats <- function(surv, comparison, p_adjust, adjustment_scope,
     )
 }
 
+# The level pairs a comparison forms, in the order run_groupwise_t_tests()
+# numbers them.
+contrast_pairs <- function(lv, comparison, control = NULL) {
+  if (identical(comparison, "concentration_vs_control")) {
+    lv <- setdiff(lv, control)
+    return(data.frame(numerator = lv, denominator = rep(as.character(control), length(lv)),
+                      stringsAsFactors = FALSE))
+  }
+  m <- utils::combn(lv, 2)
+  data.frame(numerator = m[1, ], denominator = m[2, ], stringsAsFactors = FALSE)
+}
+
+# Row of `pair_tbl` each emmeans contrast is. A full grid lists every pair, in
+# this order, within every `by` group. When emmeans finds a nested design it
+# lists fewer, so those rows are matched on the names emmeans may have written.
+match_contrast_rows <- function(contrast, by_frame, pair_tbl, var) {
+  np <- nrow(pair_tbl)
+  n_by <- if (ncol(by_frame) == 0) 1L else nrow(distinct(by_frame))
+  if (length(contrast) == np * n_by) {
+    grp <- if (ncol(by_frame) == 0) rep(1L, length(contrast)) else do.call(paste, c(lapply(by_frame, as.character), sep = "\r"))
+    return(as.integer(stats::ave(seq_along(contrast), grp, FUN = seq_along)))
+  }
+  forms <- function(x) c(x, paste0("(", x, ")"), paste0(var, x), paste0("(", var, x, ")"))
+  vapply(as.character(contrast), function(ct) {
+    hit <- which(vapply(seq_len(np), function(i) {
+      ct %in% as.vector(outer(forms(pair_tbl$numerator[i]), forms(pair_tbl$denominator[i]), paste, sep = " - "))
+    }, logical(1)))
+    if (length(hit) == 1) hit else NA_integer_
+  }, integer(1), USE.NAMES = FALSE)
+}
+
 run_contrast <- function(dat, comparison, p_adjust, control_concentration,
                          adjustment_scope = "global", emm_adjust = "none") {
   # CPS-1: the linear model is fitted to one row per biological replicate, not
@@ -2435,6 +2471,21 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   out <- as_tibble(as.data.frame(result))
   if (nrow(out) == 0) return(out)
   if (!"p.value" %in% names(out)) return(out)
+
+  # Which two levels each row compares, as columns. emmeans writes a numeric
+  # dose as "concentration_label50" and parenthesises some names, so reading the
+  # levels back out of `contrast` lost every Dunnett star on a numeric-dose
+  # figure and broke on any name containing " - ".
+  main_var <- switch(comparison, sample = "sample", time = "time_min", "concentration_label")
+  pair_tbl <- contrast_pairs(levels(droplevels(dat[[main_var]])), comparison, control_concentration)
+  idx <- match_contrast_rows(out$contrast, out[intersect(used_by_vars, names(out))], pair_tbl, main_var)
+  out$numerator <- pair_tbl$numerator[idx]
+  out$denominator <- pair_tbl$denominator[idx]
+  # Same meaning as in run_groupwise_t_tests: rank 1 is the pair the figure
+  # marks when there is more than one. Against a control every row is marked.
+  out$pair_rank <- if (identical(comparison, "concentration_vs_control")) 1L else idx
+  out$contrast <- ifelse(is.na(idx), as.character(out$contrast),
+                         paste(out$numerator, "-", out$denominator))
 
   # The `by` variables ARE the panels: one comparison family per combination.
   panel_vars <- intersect(used_by_vars, names(out))
@@ -2929,49 +2980,98 @@ annotation_data <- function(stats, sumdat, comparison, plot_mode, label_kind, sh
     if (length(v) > 0) max(v) else NA_real_
   }
 
+  # What separates the bars at one x position: the sample, or in the one-sample
+  # figure the timepoint. ggplot shares the dodge width among the bars PRESENT at
+  # that position in that facet, so a cell with no data moves its neighbours.
+  dodge_var <- switch(plot_mode, combined = "sample", survival = "sample", sample_both = "time_min", NULL)
+  if (!is.null(dodge_var) && !dodge_var %in% names(sumdat)) dodge_var <- NULL
+  facet_var <- if (identical(plot_mode, "combined") && "time_min" %in% names(sumdat)) "time_min" else NULL
+  bars <- sumdat %>%
+    mutate(bar_top = {
+      # An interval top per bar, or the mean of a bar that has no interval.
+      ifelse(is.finite(ymax), ymax, mean_y)
+    }) %>%
+    group_by(across(all_of(c("concentration_label", facet_var)))) %>%
+    mutate(
+      bar_slot = if (is.null(dodge_var)) 1L else rank(as.integer(.data[[dodge_var]]), ties.method = "first"),
+      bar_offset = if (is.null(dodge_var)) 0 else (bar_slot - (dplyr::n() + 1) / 2) * (dodge_width / dplyr::n())
+    ) %>%
+    ungroup()
+
+  # One label over one bar: its x is the bar's own dodged centre, its y the top
+  # of that bar, and its facet the bar's facet. `over` names, per statistic, the
+  # treatment, sample and timepoint of the bar. A column the statistics do not
+  # carry (emmeans drops a factor with one level) is matched only when the
+  # figure has a single level of it. A label with no bar to sit on is dropped.
+  place_over_bars <- function(stats, over) {
+    pick <- vapply(seq_len(nrow(stats)), function(i) {
+      hit <- rep(TRUE, nrow(bars))
+      for (v in intersect(names(over), names(bars))) {
+        want <- as.character(over[[v]][i])
+        if (!is.na(want)) hit <- hit & as.character(bars[[v]]) == want
+        else if (n_distinct(bars[[v]]) > 1) return(NA_integer_)
+      }
+      if (sum(hit) == 1) which(hit) else NA_integer_
+    }, integer(1))
+    stats <- stats[!is.na(pick), , drop = FALSE]
+    pick <- pick[!is.na(pick)]
+    if (nrow(stats) == 0) return(tibble())
+    stats$concentration_label <- bars$concentration_label[pick]
+    stats$y <- bars$bar_top[pick] + pad
+    stats$x <- stats$concentration_label
+    stats$dodge_offset <- bars$bar_offset[pick]
+    if (!is.null(facet_var)) stats$time_min <- as.character(bars$time_min[pick])
+    stats
+  }
+  # A statistic's own column, or NA for every row where it has none.
+  own <- function(v) if (v %in% names(stats)) as.character(stats[[v]]) else rep(NA_character_, nrow(stats))
+
   if (comparison == "survival_vs_zero") {
-    # One test per bar, so the labels have to be dodged the same way the bars
-    # are or every sample's star lands on the same x.
-    lv <- levels(droplevels(sumdat$sample))
-    k <- max(length(lv), 1)
-    yref <- sumdat %>%
-      group_by(concentration_label, sample) %>%
-      summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
-    out <- stats %>%
-      mutate(sample = factor(as.character(sample), levels = lv)) %>%
-      left_join(yref, by = c("concentration_label", "sample")) %>%
-      mutate(
-        x = concentration_label,
-        dodge_offset = if (k > 1) (match(as.character(sample), lv) - (k + 1) / 2) * (dodge_width / k) else 0
-      )
+    out <- place_over_bars(stats, list(concentration_label = own("concentration_label"), sample = own("sample")))
   } else if (comparison == "sample") {
-    # A survival summary is collapsed over time, so it has no time_min column to
-    # group by. Key on whatever both frames actually carry.
+    # Between two bars, so centred over the group. A survival summary is
+    # collapsed over time, so it has no time_min column to group by. Key on
+    # whatever both frames actually carry.
     grp <- intersect(c("concentration_label", "time_min"),
                      intersect(names(sumdat), names(stats)))
+    if (!"concentration_label" %in% names(stats)) {
+      # emmeans drops a treatment with one level; the figure still has it.
+      only <- unique(as.character(sumdat$concentration_label))
+      if (length(only) != 1) return(tibble())
+      stats$concentration_label <- factor(only, levels = levels(sumdat$concentration_label))
+      grp <- c("concentration_label", grp)
+    }
     if (length(grp) == 0) return(tibble())
     yref <- sumdat %>%
       group_by(across(all_of(grp))) %>%
       summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
     out <- stats %>% left_join(yref, by = grp) %>%
       mutate(x = concentration_label)
+  } else if (comparison == "time" && identical(plot_mode, "combined")) {
+    # The two timepoints are in two facets, so there is no "between" to centre
+    # on: the label sits over the sample's own bar at the later timepoint, and
+    # the caption says what that bar is compared with.
+    out <- place_over_bars(stats, list(concentration_label = own("concentration_label"),
+                                       sample = own("sample"), time_min = own("denominator")))
   } else if (comparison == "time") {
+    if (!"concentration_label" %in% names(stats)) {
+      only <- unique(as.character(sumdat$concentration_label))
+      if (length(only) != 1) return(tibble())
+      stats$concentration_label <- factor(only, levels = levels(sumdat$concentration_label))
+    }
     yref <- sumdat %>%
       group_by(concentration_label) %>%
       summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
     out <- stats %>% left_join(yref, by = "concentration_label") %>%
       mutate(x = concentration_label)
   } else if (comparison == "concentration_vs_control") {
-    stats <- stats %>%
-      mutate(concentration_label = sub(" - .*", "", contrast))
-    yref <- sumdat %>%
-      group_by(concentration_label) %>%
-      summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
-    out <- stats %>% left_join(yref, by = "concentration_label") %>%
-      mutate(x = concentration_label)
+    out <- place_over_bars(stats, list(
+      concentration_label = if ("numerator" %in% names(stats)) own("numerator") else sub(" - .*", "", own("contrast")),
+      sample = own("sample"), time_min = own("time_min")))
   } else {
     return(tibble())
   }
+  if (nrow(out) == 0) return(tibble())
 
   # A numeric copy of the discrete x position. geom_text can be nudged
   # continuously along it, which a factor level cannot be, and it is what the
@@ -2979,7 +3079,10 @@ annotation_data <- function(stats, sumdat, comparison, plot_mode, label_kind, sh
   x_levels <- levels(sumdat$concentration_label)
   out %>% mutate(
     x_pos = match(as.character(x), x_levels) + (if ("dodge_offset" %in% names(out)) dodge_offset else 0)
-  )
+  ) %>%
+    # A label with nowhere to go must not reach the figure, where one missing
+    # position would open a panel headed NA.
+    filter(is.finite(x_pos), is.finite(y))
 }
 
 plot_group_cols <- function(plot_mode) {
@@ -3351,6 +3454,15 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
         lv <- levels(droplevels(dat$sample))
         caption_parts <- c(caption_parts, paste0(
           "plot annotates ", lv[1], " vs ", lv[2], " only; all sample pairs are in the Statistics tab"))
+      }
+      if (identical(resolved_cmp, "concentration_all")) {
+        caption_parts <- c(caption_parts,
+          "no treatment pair is marked on the plot; every pair is in the Statistics tab")
+      }
+      if (identical(resolved_cmp, "time") && identical(plot_mode, "combined")) {
+        lv <- levels(droplevels(dat$time_min))
+        if (length(lv) >= 2) caption_parts <- c(caption_parts, paste0(
+          "each label sits over the ", lv[2], " bar and compares it with the same sample and treatment at ", lv[1]))
       }
       if (identical(resolved_cmp, "time") && nlevels(droplevels(dat$time_min)) > 2) {
         lv <- levels(droplevels(dat$time_min))
@@ -5469,6 +5581,10 @@ server <- function(input, output, session) {
     }
 
     ann <- current_annotation()
+    # Labels in another facet can share the same x and y; the click names its facet.
+    if (is.null(canvas$selected) && !is.null(click$panelvar1) && "time_min" %in% names(ann)) {
+      ann <- ann[as.character(ann$time_min) %in% as.character(click$panelvar1), , drop = FALSE]
+    }
     if (nrow(ann) == 0) {
       showNotification("There are no statistic labels on this figure to move.", type = "warning")
       return()
@@ -6250,9 +6366,12 @@ server <- function(input, output, session) {
       add_check(
         "Pairwise coverage on the figure",
         !(identical(active_comparison(), "sample") && n_distinct(dat$sample) > 2) &&
-          !(identical(active_comparison(), "time") && n_distinct(dat$time_min) > 2),
+          !(identical(active_comparison(), "time") && n_distinct(dat$time_min) > 2) &&
+          !identical(active_comparison(), "concentration_all"),
         "Every tested pair is annotated on the figure.",
-        "More pairs were tested than the figure annotates; only the first pair is starred. The caption says so and the full table is in the Statistics tab."
+        if (identical(active_comparison(), "concentration_all"))
+          "All treatment pairs were tested and none is marked on the figure. The caption says so and the full table is in the Statistics tab."
+        else "More pairs were tested than the figure annotates; only the first pair is starred. The caption says so and the full table is in the Statistics tab."
       ),
       add_check(
         "Legend placement",

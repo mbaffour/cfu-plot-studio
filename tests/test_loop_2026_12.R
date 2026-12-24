@@ -167,5 +167,94 @@ drive(lodd, modifyList(MAP, list(col_bio_rep = "Culture")), list(plot_mode = "sa
   ok("LOD wells are counted as wells", current_summary()$n_lod_substituted[1] == 2 && summary_for_export()$n_lod_substituted[1] == 2)
 })
 
+# ===========================================================================
+cat("\n-- CFU-R1-03: every label over its own bar, in its own facet --\n")
+# ===========================================================================
+set.seed(4)
+grid3 <- expand.grid(Replicate = 1:3, Treatment = c("0", "50", "100"), Sample = c("A", "B", "C"), Time = c(0, 120), stringsAsFactors = FALSE)
+grid3$CFU <- 10^(8 - (grid3$Time / 120) * c(A = .2, B = 1.5, C = 3)[grid3$Sample] * as.numeric(grid3$Treatment) / 50 + rnorm(nrow(grid3), 0, .1))
+text3 <- transform(grid3, Treatment = c("0" = "none", "50" = "ATc - low", "100" = "ATc - high")[Treatment])
+gap3 <- grid3[!(grid3$Sample == "B" & grid3$Treatment == "50"), ]     # a missing bar moves its neighbours
+fig_in <- modifyList(base_settings, list(comparison = "sample"))
+run_tests <- function(dat, cmp, m, ctl) {
+  if (is_emmeans_method(m)) run_contrast(dat, cmp, "BH", ctl, "global", emmeans_adjust_for(m))
+  else run_groupwise_t_tests(dat, cmp, "BH", "global", ctl, m)
+}
+problems <- character(0); placed <- 0
+for (dn in c("numeric", "text", "gap")) {
+  full <- prep(list(numeric = grid3, text = text3, gap = gap3)[[dn]])
+  for (pm in c("combined", "sample_both", "sample_time")) {
+    dat <- switch(pm, combined = full, sample_both = droplevels(filter(full, sample == "C")),
+                  sample_time = droplevels(filter(full, sample == "C", time_min == "120 min")))
+    ctl <- levels(dat$concentration_label)[1]
+    sm <- plot_summary(dat, pm, "log10", "SD")
+    for (cmp in c("sample", "time", "concentration_vs_control")) for (m in c("welch", "wilcoxon", "emmeans", "emmeans_tukey", "emmeans_dunnett")) {
+      tag <- paste(dn, pm, cmp, m)
+      st <- suppressMessages(run_tests(dat, cmp, m, ctl))
+      if (!"p.value" %in% names(st)) next
+      an <- tryCatch(annotation_data(st, sm, cmp, pm, "stars", TRUE, "log10"), error = function(e) conditionMessage(e))
+      if (is.character(an)) { problems <- c(problems, paste(tag, an)); next }
+      testable <- sum(st$pair_rank == 1 & is.finite(st$p.value))
+      if (nrow(an) == 0 && testable > 0) { problems <- c(problems, paste(tag, "drew no label")); next }
+      if (nrow(an) != testable) problems <- c(problems, paste(tag, nrow(an), "labels for", testable, "tests"))
+      if (nrow(an) == 0) next
+      placed <- placed + nrow(an)
+      where <- paste(if (pm == "combined") an$time_min, round(an$x_pos, 6))
+      if (any(duplicated(where))) problems <- c(problems, paste(tag, "overprinted"))
+      if (!all(is.finite(an$x_pos)) || !all(is.finite(an$y))) problems <- c(problems, paste(tag, "no position"))
+      if (pm == "combined" && !all(as.character(an$time_min) %in% levels(dat$time_min))) problems <- c(problems, paste(tag, "facet not in the data"))
+      # Against the bars ggplot actually draws, not the app's own arithmetic.
+      if (cmp == "concentration_vs_control" || (cmp == "time" && pm == "combined")) {
+        p <- make_cfu_plot(dat, sm, an, pm, "log10", "SD", fig_in)
+        b <- suppressWarnings(ggplot_build(p)); bars <- b$data[[1]]
+        lay <- b$layout$layout
+        lab_panel <- if (pm == "combined") lay$PANEL[match(as.character(an$time_min), as.character(lay$time_min))] else rep(lay$PANEL[1], nrow(an))
+        on_bar <- mapply(function(pn, x) any(bars$PANEL == pn & abs((bars$xmin + bars$xmax) / 2 - x) < 1e-6), lab_panel, an$x_pos)
+        if (!all(on_bar)) problems <- c(problems, paste(tag, "label is not over a bar"))
+        if (nrow(lay) != (if (pm == "combined") 2 else 1)) problems <- c(problems, paste(tag, "extra panel"))
+      }
+    }
+  }
+}
+ok(sprintf("%d labels over the whole matrix: none missing, overprinted, off its bar or in an invented facet", placed),
+   length(problems) == 0 && placed > 100, paste(head(problems, 8), collapse = " | "))
+
+d3 <- prep(text3)
+em <- run_contrast(d3, "sample", "BH", "none", "global", "none")
+ok("emmeans rows carry the pair they compare, ranked as in the t tests",
+   identical(em$contrast[em$pair_rank == 1], rep("A - B", 6)) && all(em$numerator %in% c("A", "B")) && setequal(em$pair_rank, 1:3))
+cell_mean <- function(s, tr, tm) mean(d3$log10_cfu[d3$sample == s & d3$concentration_label == tr & d3$time_min == tm])
+ok("and numerator minus denominator is the estimate's sign and size",
+   near(em$estimate, mapply(function(a, b, tr, tm) cell_mean(a, tr, tm) - cell_mean(b, tr, tm),
+                            em$numerator, em$denominator, as.character(em$concentration_label), as.character(em$time_min)), 1e-8))
+ed <- run_contrast(prep(grid3), "concentration_vs_control", "BH", "0", "global", "dunnettx")
+ok("numeric doses are named as doses in the table", all(ed$contrast %in% c("50 - 0", "100 - 0")), unique(ed$contrast))
+ev <- run_contrast(d3, "time", "BH", "none", "global", "none")
+ok("time contrasts are earlier minus later, as in the t tests",
+   all(ev$contrast == "0 min - 120 min") && near(ev$estimate, mapply(function(s, tr) cell_mean(s, tr, "0 min") - cell_mean(s, tr, "120 min"),
+                                                                  as.character(ev$sample), as.character(ev$concentration_label)), 1e-8))
+# Each label stands on the bar it belongs to, not on the tallest one nearby.
+vs <- run_groupwise_t_tests(d3, "concentration_vs_control", "BH", "global", "none", "welch")
+sm <- plot_summary(d3, "combined", "log10", "SD"); an <- annotation_data(vs, sm, "concentration_vs_control", "combined", "stars", TRUE, "log10")
+top <- mapply(function(s, tr, tm) sm$ymax[sm$sample == s & sm$concentration_label == tr & sm$time_min == tm], an$sample, as.character(an$concentration_label), an$time_min)
+ok("a label's height comes from its own bar", near(an$y, unname(top) + 0.45))
+drive(text3, MAP, list(comparison = "concentration_all"), {
+  ok("all treatment pairs: the caption says none is marked", grepl("no treatment pair is marked on the plot", one_line(current_plot()), fixed = TRUE))
+})
+drive(text3, MAP, list(comparison = "time"), {
+  ok("time in the faceted figure: the caption says what each label compares",
+     grepl("each label sits over the 120 min bar and compares it with the same sample and treatment at 0 min", one_line(current_plot()), fixed = TRUE))
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-06: 'All treatment pairs' with a strain that has one treatment --\n")
+# ===========================================================================
+part <- text3[text3$Sample == "A" | text3$Treatment == "none", ]
+r <- tryCatch(run_groupwise_t_tests(prep(part), "concentration_all", "BH", "global", "none", "welch"), error = function(e) conditionMessage(e))
+ok("the strains that can be tested are", is.data.frame(r) && nrow(r) == 6 && all(r$sample == "A"), if (is.character(r)) r)
+alone <- text3[(text3$Sample == "A" & text3$Treatment == "none") | (text3$Sample == "B" & text3$Treatment != "none" & text3$Treatment != "ATc - low"), ]
+r <- tryCatch(run_groupwise_t_tests(prep(alone), "concentration_all", "BH", "global", "none", "welch"), error = function(e) list(message = conditionMessage(e)))
+ok("nothing to pair at all is a sentence, not an error", grepl("no treatment pair to test", r$message[1]), r$message[1])
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

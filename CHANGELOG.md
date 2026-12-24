@@ -68,6 +68,8 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   correction. The caption, subtitle and `test` column said Tukey HSD. The p values are the same as
   before (example: Sidak 0.0615; Tukey HSD over all pairs would be 0.0730). Choose Dunnett for
   comparisons with a control, or *All treatment pairs* for Tukey HSD.
+- **The n row** has its own space in a figure with no treatment column. It was printed over the caption, and
+  off the page with the caption off. Figures with a treatment column are drawn as before.
 - **MG1655+ and MG1655-** (names that differ only in punctuation) have their own colour pickers.
 - **A preset** restores the survival baseline, readout, axis, replicate matching and y limits, and
   the bundle's `plot_preset.json` carries the sample and timepoint colours.

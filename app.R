@@ -3707,6 +3707,9 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   # The n row under the axis must show the same unit the caption quotes.
   sumdat$n_label <- if (have_bio) sumdat$n_bio else sumdat$n
   draw_n_labels <- isTRUE(input$show_n_labels) && length(group_ns) > 0 && !n_is_constant
+  # The n row stands in the space kept above the axis title. A figure with no axis
+  # title keeps that space with an empty one, or the row prints over the caption.
+  if (draw_n_labels && is.null(x_title) && !identical(input$bar_orientation, "horizontal")) x_title <- ""
 
   # The n row is drawn outside the panel, so it has to be placed past whatever
   # vertical space the tick labels take -- which grows with the label angle.

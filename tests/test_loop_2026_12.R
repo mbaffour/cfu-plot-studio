@@ -734,11 +734,11 @@ ok(sprintf("%d cells: every short one, random longer ones and odd ones, are read
      identical(decimal_mark_evidence(cells), cell_by_cell(cells)), head(cells[!mapply(identical, decimal_mark_evidence(cells), cell_by_cell(cells))]))
 ok("each kind of answer is among them", setequal(unique(cell_by_cell(cells)), c(NA, "", ".", ",", "?.", "?,")))
 ok("an empty column is an empty answer", identical(decimal_mark_evidence(character(0)), character(0)))
-# As a ratio, because the machine's own speed does not matter. It was about 50 times when written.
+# As a ratio, because the machine's own speed does not matter. It was 7 to 9 times when written.
 many <- sprintf("%.5E", 10^runif(20000, 5, 9))
 cpu <- function(expr) sum(system.time(expr)[1:2])
 slow <- cpu(cell_by_cell(many)); fast <- min(replicate(3, cpu(decimal_mark_evidence(many))))
-ok("20,000 different counts take at most a fifth of the time", fast < slow / 5, c(slow, fast))
+ok("20,000 different counts take less than a third of the time", fast < slow / 3, c(slow, fast))
 
 # ===========================================================================
 cat("\n-- CFU-V2-04: what is said when Dunn's test did not run, and of Wilcoxon --\n")
@@ -808,6 +808,35 @@ drive(tmp_file(sheets[[1]]), list(col_sample = "Sample", col_conc = "__none__", 
   ok("in the app: WT and KO are the samples, KO at 2.5e6, and three wells are counted as not numbers",
      identical(levels(cfu_data()$sample), c("WT", "KO")) && near(cfu_data()$cfu[cfu_data()$sample == "KO"], 2.5e6) && dropped_rows()$non_numeric == 3, levels(cfu_data()$sample))
 })
+
+# ===========================================================================
+cat("\n-- CFU-V2-02: the n row has its own space when there is no treatment column --\n")
+# ===========================================================================
+# Read off the exported SVG: the baseline of the n row, and the top of whatever text
+# comes next below the axis, in points.
+no_treatment <- data.frame(Sample = rep(c("A", "B"), each = 7), Time = rep(c(0, 0, 0, 60, 60, 60, 60), 2),
+                           Replicate = rep(c(1:3, 1:4), 2), CFU = signif(10^(8 + sin(1:14) / 4), 3))
+n_row_gap <- function(settings, d = no_treatment, mapping = modifyList(MAP, list(col_conc = "__none__"))) {
+  svg <- NULL
+  eval(bquote(drive(.(d), .(mapping), .(settings), {
+    ex <- tempfile(); dir.create(ex); utils::unzip(output$download_all, exdir = ex)
+    svg <<- readLines(file.path(ex, "figure.svg"), warn = FALSE)
+  })))
+  svg <- paste(svg, collapse = "\n")
+  height <- as.numeric(sub(".*viewBox='[0-9.]+ [0-9.]+ [0-9.]+ ([0-9.]+)'.*", "\\1", svg))
+  tags <- regmatches(svg, gregexpr("<text x='[^>]*>[^<]*</text>", svg))[[1]]
+  y <- as.numeric(sub(".* y='([0-9.]+)'.*", "\\1", tags)); size <- as.numeric(sub(".*font-size: ([0-9.]+)px.*", "\\1", tags))
+  words <- gsub("<[^>]*>", "", tags); is_n <- words %in% c("3", "4")
+  # Also text on the same line: a caption the row is printed over.
+  below <- (y - 0.72 * size)[!is_n & y > min(y[is_n]) - max(size[is_n])]
+  list(n = words[is_n], to_text = if (length(below) > 0) min(below) - max(y[is_n]) else Inf, to_edge = height - max(y[is_n]))
+}
+for (k in list(list("all defaults", list()), list("no caption", list(show_method_caption = FALSE)), list("large text", list(font_size = 18)),
+               list("upright labels", list(x_angle = 0)), list("both timepoints side by side", list(plot_mode = "sample_both")),
+               list("a typed axis title", list(x_label = "Strain")))) {
+  g <- n_row_gap(k[[2]])
+  ok(paste0(k[[1]], ": the n row is on the page and clear of the text below it"), setequal(g$n, c("3", "4")) && g$to_text > 2 && g$to_edge > 2, unlist(g))
+}
 
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

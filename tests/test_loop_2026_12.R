@@ -112,5 +112,60 @@ check("an ordinary comma file gets no extra sentence", length(import_sentences(i
 imp <- import_cfu_file(tmp_file(c("Sample;CFU", "A;1.5E+08", "B;2.5E+08")), "p.csv", csv_format = "semicolon")
 check("choosing the semicolon dialect by hand does not bring the tenfold error back", near(imp$data$CFU, c(1.5e8, 2.5e8)))
 
+# ===========================================================================
+cat("\n-- CFU-R1-02: bars, error bars and Summary count biological replicates --\n")
+# ===========================================================================
+# Three cultures, four plates each. The culture means are 7.00, 7.20 and 6.85
+# by construction, so the answers are base R on those three numbers.
+offs <- c(-.06, -.02, .02, .06); cultures <- c(7, 7.2, 6.85)
+plated <- bind_rows(lapply(c(ctl = 0, trt = -2), function(shift) {
+  tibble(Culture = rep(1:3, each = 4), Replicate = rep(1:4, 3), log = rep(cultures, each = 4) + rep(offs, 3) + shift)
+}), .id = "Treatment") %>% mutate(Sample = "S", Time = 0, CFU = 10^log)
+want <- list(mean = mean(cultures), sd = sd(cultures), sem = sd(cultures) / sqrt(3), ci = qt(.975, 2) * sd(cultures) / sqrt(3))
+ok("the known answers are the ones in the report", near(c(want$sd, want$sem, want$ci), c(0.1755942, 0.1013794, 0.4362002), 1e-6))
+drive(plated, modifyList(MAP, list(col_bio_rep = "Culture")), list(plot_mode = "sample_time", error_type = "95% CI", show_ns = TRUE), {
+  s <- current_summary() %>% filter(concentration_label == "ctl")
+  ok("the bar is the mean of the culture means", near(s$mean_y, want$mean))
+  ok("SD, SEM and the 95% CI are over three cultures",
+     near(c(s$sd_y, s$sem_y, s$err_y), c(want$sd, want$sem, want$ci)), c(s$sd_y, s$sem_y, s$err_y))
+  ok("n is 3, and the 12 wells are still known", s$n == 3 && s$n_bio == 3 && s$n_wells == 12)
+  t <- summary_for_export() %>% filter(concentration_label == "ctl")
+  ok("summary.csv says the same", t$n == 3 && t$n_technical_measurements == 12 &&
+       near(c(t$mean_log10_cfu, t$sd_log10_cfu, t$sem_log10_cfu), c(want$mean, want$sd, want$sem)))
+  cap <- one_line(current_plot())
+  ok("the caption keeps the well count", grepl("n = 3 biological replicates per group (12 technical measurements", cap, fixed = TRUE), cap)
+  qa <- figure_qa()
+  ok("Figure QA quotes the same n", grepl("n = 3 for every group", qa$details[qa$check == "Replicate n on figure"]))
+  st <- current_stats()
+  bars <- current_summary()
+  ok("the drawn difference is the tested difference",
+     near(diff(bars$mean_y), st$estimate_log10_difference), c(diff(bars$mean_y), st$estimate_log10_difference))
+  ok("every plate is still drawn as a point", nrow(plot_data()) == 24)
+})
+# 6 + 1 + 1 plates: the over-plated culture used to pull the bar to 7.5.
+uneven <- bind_rows(
+  tibble(Treatment = "ctl", Culture = c(rep(1, 6), 2, 3), log = c(rep(8, 6), 6, 6)),
+  tibble(Treatment = "trt", Culture = 1:3, log = c(6.1, 6, 6.2))
+) %>% mutate(Sample = "S", Time = 0, Replicate = row_number(), CFU = 10^log)
+drive(uneven, modifyList(MAP, list(col_bio_rep = "Culture")), list(plot_mode = "sample_time"), {
+  b <- current_summary()
+  ok("unequal plating does not move the bar", near(b$mean_y, c(mean(c(8, 6, 6)), 6.1)), b$mean_y)
+  ok("and the bars differ by what the test reports", near(b$mean_y[2] - b$mean_y[1], current_stats()$estimate_log10_difference))
+})
+# A well that names no culture is in no test, so it is in no bar either.
+unl <- plated; unl$Culture[1] <- NA
+drive(unl, modifyList(MAP, list(col_bio_rep = "Culture")), list(plot_mode = "sample_time"), {
+  ok("an unlabelled well is counted in the caption, not in the bar",
+     current_summary()$n_wells[1] == 11 && grepl("1 measurement(s) with no biological replicate label", one_line(current_plot()), fixed = TRUE))
+})
+one_row <- prep(tibble(Sample = "S", Treatment = rep(c("a", "b"), each = 3), Time = 0, Replicate = rep(1:3, 2), CFU = c(3e7, 5e7, 4e7, 1e5, 3e5, 2e5)))
+ok("one row per replicate: figure and table summaries are untouched, to the last bit",
+   identical(figure_summary(one_row, "combined", "log10", "SD"), plot_summary(one_row, "combined", "log10", "SD")) &&
+     identical(table_summary(one_row), summary_cfu(one_row)))
+lodd <- plated; lodd$CFU[1:2] <- 0
+drive(lodd, modifyList(MAP, list(col_bio_rep = "Culture")), list(plot_mode = "sample_time", lod_mode = "substitute", lod_value = 100), {
+  ok("LOD wells are counted as wells", current_summary()$n_lod_substituted[1] == 2 && summary_for_export()$n_lod_substituted[1] == 2)
+})
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

@@ -2767,6 +2767,63 @@ plot_summary <- function(dat, plot_mode, y_mode, error_type, clamp_zero = TRUE) 
   out
 }
 
+# ---------------------------------------------------------------------------
+# What a bar and its error bar summarise
+# ---------------------------------------------------------------------------
+# The tests have used one value per biological replicate since 0.2.0, but the
+# bars, the error bars and the Summary tab still counted plates, beside a
+# caption that quotes n in biological replicates. Three cultures plated four
+# times each drew a 95% CI of half-width 0.10 log10 where three cultures give
+# 0.44. Both summaries now start from the frame the tests start from.
+#
+# Returned untouched when there is nothing to average (one row per replicate, no
+# replicate column, or a survival frame, which is already one row per pair), so
+# those figures and tables keep every last digit.
+summary_units <- function(dat) {
+  if (!has_biological_replicates(dat) || is_survival_frame(dat)) return(dat)
+  cell <- paste(dat$sample, dat$concentration_label, dat$time_min, dat$bio_replicate, sep = "\r")
+  if (!anyNA(dat$bio_replicate) && !any(duplicated(cell))) return(dat)
+  aggregate_biological_replicates(dat)
+}
+
+# Wells behind each summary row: how many were averaged, and how many of those
+# sat at the limit of detection (the aggregated frame can only count cultures).
+well_counts <- function(dat, by) {
+  if (!"lod_substituted" %in% names(dat)) dat$lod_substituted <- FALSE
+  dat %>%
+    filter(!is.na(bio_replicate)) %>%
+    group_by(across(all_of(by))) %>%
+    summarize(n_wells = dplyr::n(), n_lod_wells = sum(lod_substituted, na.rm = TRUE), .groups = "drop")
+}
+
+# plot_summary() at the unit of replication, plus n_wells when plates were
+# averaged, so the caption can still say how many measurements went in.
+figure_summary <- function(dat, plot_mode, y_mode, error_type, clamp_zero = TRUE) {
+  units <- summary_units(dat)
+  out <- plot_summary(units, plot_mode, y_mode, error_type, clamp_zero = clamp_zero)
+  if (identical(units, dat)) return(out)
+  by <- intersect(c("concentration_label", "sample", "time_min"), names(out))
+  out %>%
+    left_join(well_counts(dat, by), by = by) %>%
+    mutate(n_lod_substituted = n_lod_wells) %>%
+    select(-n_lod_wells)
+}
+
+# The Summary tab and summary.csv, at the same unit as the figure.
+table_summary <- function(dat) {
+  if (is_survival_frame(dat)) return(summary_survival(dat))
+  units <- summary_units(dat)
+  out <- summary_cfu(units)
+  if (identical(units, dat)) return(out)
+  by <- c("sample", "concentration_label", "time_min")
+  out %>%
+    left_join(well_counts(dat, by), by = by) %>%
+    mutate(n_lod_substituted = n_lod_wells) %>%
+    select(-n_lod_wells) %>%
+    rename(n_technical_measurements = n_wells) %>%
+    relocate(n_technical_measurements, .after = n_biological_replicates)
+}
+
 # Stable identity for one statistic label, so a nudge the user applies by
 # dragging survives a re-render, a filter change and a preset round-trip.
 annotation_key <- function(ann) {
@@ -3184,7 +3241,10 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   bio_ns <- if ("n_bio" %in% names(sumdat)) sumdat$n_bio else rep(NA_integer_, nrow(sumdat))
   have_bio <- length(bio_ns) > 0 && any(!is.na(bio_ns))
   group_ns <- if (have_bio) bio_ns[is.finite(bio_ns)] else sumdat$n[is.finite(sumdat$n)]
-  wells_per_group <- sumdat$n[is.finite(sumdat$n)]
+  # n_wells is there when plates were averaged into replicates for the bars; a
+  # summary taken straight from the plates counts them in n.
+  wells <- if ("n_wells" %in% names(sumdat)) sumdat$n_wells else sumdat$n
+  wells_per_group <- wells[is.finite(wells)]
   n_is_constant <- length(group_ns) > 0 && length(unique(group_ns)) == 1
   # The n row under the axis must show the same unit the caption quotes.
   sumdat$n_label <- if (have_bio) sumdat$n_bio else sumdat$n
@@ -3225,8 +3285,21 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       n_caption, " (",
       if (length(unique(wells_per_group)) == 1) wells_per_group[1]
       else paste0(min(wells_per_group), "-", max(wells_per_group)),
-      " technical measurements, averaged on the log10 scale before testing)"
+      " technical measurements, averaged on the log10 scale before testing",
+      if ("n_wells" %in% names(sumdat)) " and for the bars and error bars",
+      if ("n_wells" %in% names(sumdat) && isTRUE(input$show_points)) "; each point is one measurement",
+      ")"
     )
+  }
+  # A well that does not name its biological replicate is in no bar, no error
+  # bar and no test, but it is still drawn as a point.
+  n_unlabelled <- if (have_bio && "n_wells" %in% names(sumdat) && "bio_replicate" %in% names(dat)) {
+    sum(is.na(dat$bio_replicate) | !nzchar(dat$bio_replicate))
+  } else 0
+  if (n_unlabelled > 0) {
+    n_caption <- paste0(n_caption, "; ", n_unlabelled,
+                        " measurement(s) with no biological replicate label are in no bar, error bar or test",
+                        if (isTRUE(input$show_points)) ", only among the points")
   }
 
   # Auto methods caption: names error-bar type, replicate n, and (when stats are
@@ -5705,7 +5778,8 @@ server <- function(input, output, session) {
   output$data_status <- renderUI({
     dat <- data_if_ready(filtered_data())
     if (is.null(dat)) return(NULL)
-    rep_counts <- dat %>%
+    # Counted at the unit of replication, not in plates.
+    rep_counts <- aggregate_biological_replicates(dat) %>%
       group_by(sample, concentration_label, time_min) %>%
       summarise(n_reps = n_distinct(replicate), .groups = "drop")
     min_reps <- if (nrow(rep_counts) > 0) min(rep_counts$n_reps, na.rm = TRUE) else NA_integer_
@@ -5746,8 +5820,8 @@ server <- function(input, output, session) {
       collapsed <- nrow(dat) - nrow(aggregate_biological_replicates(dat))
       if (collapsed > 0) {
         div(class = "lab-tip ok", sprintf(
-          "%d technical measurement(s) are averaged on the log10 scale into their biological replicate before any test, so n counts cultures rather than plates.",
-          collapsed
+          "%d measurements are averaged on the log10 scale into %d biological replicate values before any bar, error bar or test, so n counts cultures rather than plates.",
+          sum(!is.na(dat$bio_replicate)), nrow(aggregate_biological_replicates(dat))
         ))
       } else NULL
     }
@@ -5976,8 +6050,9 @@ server <- function(input, output, session) {
   current_summary <- reactive({
     # clamp_zero = FALSE in survival mode: 0 is the no-change reference there,
     # not a floor, and clamping would hide killing.
-    plot_summary(plot_data(), input$plot_mode, input$y_mode, input$error_type,
-                 clamp_zero = !identical(input$plot_mode, "survival"))
+    # One value per biological replicate, as in the tests: see summary_units().
+    figure_summary(plot_data(), input$plot_mode, input$y_mode, input$error_type,
+                   clamp_zero = !identical(input$plot_mode, "survival"))
   })
 
   current_stats <- reactive({
@@ -6028,7 +6103,8 @@ server <- function(input, output, session) {
     dat <- plot_data()
     sumdat <- current_summary()
     stats <- current_stats()
-    rep_counts <- dat %>%
+    # Counted at the unit of replication, not in plates.
+    rep_counts <- aggregate_biological_replicates(dat) %>%
       group_by(sample, concentration_label, time_min) %>%
       summarise(n_reps = n_distinct(replicate), .groups = "drop")
     max_label_chars <- max(nchar(as.character(levels(droplevels(dat$concentration_label)))), na.rm = TRUE)
@@ -6283,8 +6359,7 @@ server <- function(input, output, session) {
   })
 
   output$summary_table <- renderDT({
-    d <- plot_data()
-    datatable(if (is_survival_frame(d)) summary_survival(d) else summary_cfu(d),
+    datatable(table_summary(plot_data()),
               options = list(pageLength = 12, scrollX = TRUE))
   })
 
@@ -6470,7 +6545,9 @@ server <- function(input, output, session) {
         unit = replication_unit_label(filtered_data()),
         biological_replicate_column = column_mapping()$bio_replicate %||% NA_character_,
         rows_before_aggregation = nrow(filtered_data()),
-        units_after_aggregation = nrow(aggregate_biological_replicates(filtered_data()))
+        units_after_aggregation = nrow(aggregate_biological_replicates(filtered_data())),
+        bars_error_bars_and_tests_use = if (has_biological_replicates(filtered_data()))
+          "one value per biological replicate" else "every row (no biological replicate column)"
       ),
       limit_of_detection = {
         lod <- lod_report()
@@ -6762,8 +6839,7 @@ server <- function(input, output, session) {
 
   # Must mirror output$summary_table exactly: the button sits under the table.
   summary_for_export <- reactive({
-    d <- plot_data()
-    if (is_survival_frame(d)) summary_survival(d) else summary_cfu(d)
+    table_summary(plot_data())
   })
 
   output$download_summary <- downloadHandler(

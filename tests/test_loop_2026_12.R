@@ -757,5 +757,57 @@ ok("only two-group panels: anova.csv and the ANOVA tab say no test was reported,
 eval(bquote(drive(uneven_panels, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), .(note_grab))))
 ok("one panel with three groups is enough for them to describe Dunn's test", all(grepl("reports Dunn's test, the rank-based post-hoc", unlist(dunn_note))), unlist(dunn_note))
 
+# ===========================================================================
+cat("\n-- CFU-V2-01: in a wide table a sample that is mostly TNTC is still a sample --\n")
+# ===========================================================================
+# What every row of the long table should be, written out by hand from the sheet.
+as_read <- function(lines, layout = "auto", ext = ".csv") {
+  f <- if (is.character(lines)) tmp_file(lines, ext) else lines$file
+  imp <- import_cfu_file(f, paste0("w", ext), layout = layout)
+  if (!isTRUE(imp$ok)) return(paste("refused:", imp$message))
+  m <- mapped_roles(imp$data, imp$roles)
+  paste(m$sample, m$concentration, m$time, ifelse(is.na(m$cfu), "-", format(m$cfu, scientific = FALSE, trim = TRUE)), sep = "|")
+}
+same_rows <- function(got, want) identical(sort(got), sort(want))
+rows_wt <- c("WT||0|150000000", "WT||0|250000000", "WT||60|15000000", "WT||60|25000000")
+rows_ko <- c("KO||0|2500000", "KO||0|-", "KO||60|-", "KO||60|-")
+sheets <- list(
+  "semicolon, decimal comma" = c("Time (min);WT;KO", "0;1,5E+08;2,5E+06", "0;2,5E+08;TNTC", "60;1,5E+07;TNTC", "60;2,5E+07;TNTC"),
+  "comma, decimal point" = c("Time (min),WT,KO", "0,1.5E+08,2.5E+06", "0,2.5E+08,TNTC", "60,1.5E+07,TNTC", "60,2.5E+07,TNTC"),
+  "tab" = c("Time (min)\tWT\tKO", "0\t1.5E+08\t2.5E+06", "0\t2.5E+08\tTNTC", "60\t1.5E+07\tTNTC", "60\t2.5E+07\tTNTC"),
+  "other words for a plate not counted" = c("Time (min),WT,KO", "0,1.5E+08,2.5E+06", "0,2.5E+08,n.d.", "60,1.5E+07,>300", "60,2.5E+07,too many to count"))
+for (k in names(sheets)) for (layout in c("auto", "wide_samples")) {
+  got <- as_read(sheets[[k]], layout)
+  ok(paste0(k, ", layout ", layout, ": WT and KO, cell for cell"), same_rows(got, c(rows_wt, rows_ko)), got)
+}
+if (requireNamespace("writexl", quietly = TRUE)) {
+  x <- tempfile(fileext = ".xlsx")
+  writexl::write_xlsx(data.frame(`Time (min)` = c(0, 0, 60, 60), WT = c(1.5e8, 2.5e8, 1.5e7, 2.5e7), KO = c("2500000", "TNTC", "TNTC", "TNTC"), check.names = FALSE), x)
+  got <- as_read(list(file = x), ext = ".xlsx")
+  ok("Excel too", same_rows(got, c(rows_wt, rows_ko)), got)
+} else cat("  SKIP  Excel: writexl is not installed\n")
+got <- as_read(c("Time (min),WT,KO", "0,1.5E+08,TNTC", "60,1.5E+07,TNTC"))
+ok("a strain that was never countable is a sample with no counts, not the sample names", same_rows(got, c("WT||0|150000000", "WT||60|15000000", "KO||0|-", "KO||60|-")), got)
+got <- as_read(c("Treatment,WT,KO", "PBS,1.5E+08,2.5E+06", "phage,2.5E+08,TNTC", "phage,1.5E+07,TNTC"))
+ok("beside a treatment column", same_rows(got, c("WT|PBS||150000000", "WT|phage||250000000", "WT|phage||15000000", "KO|PBS||2500000", "KO|phage||-", "KO|phage||-")), got)
+got <- as_read(c("Strain,Rep 1,Rep 2,Rep 3", "WT,1.5E+08,2.5E+08,TNTC", "KO,1.5E+06,2.5E+06,TNTC", "mut,1.5E+05,2.5E+05,3.5E+05"))
+ok("a replicate column that is mostly TNTC is a replicate, not the treatment", same_rows(got, c("WT|||150000000", "WT|||250000000", "WT|||-", "KO|||1500000", "KO|||2500000", "KO|||-", "mut|||150000", "mut|||250000", "mut|||350000")), got)
+got <- as_read(c("Time (min),Vector,KO", "0,12,1.5E+08", "0,TNTC,2.5E+08", "60,15,1.5E+07", "60,TNTC,2.5E+07"))
+ok("a strain called Vector counted as 12, TNTC, 15, TNTC is a sample too", sum(grepl("^Vector", got)) == 4 && sum(grepl("^KO", got)) == 4 && "Vector||60|15" %in% got, got)
+got <- as_read(c("Time (min);WT;KO", "0;1,5E+08;2,5E+06", "0;2,5E+08;2.5E+06", "60;1,5E+07;TNTC", "60;2,5E+07;TNTC", "60;2,5E+07;TNTC"))
+ok("one that uses both decimal marks is refused, not drawn", length(got) == 1 && grepl("^refused: The column 'KO' mixes", got), got)
+# Tables that are long stay long, with the same columns in the same roles.
+stays <- list(c("Strain,Result", "WT,1.5E+08", "WT,TNTC", "KO,TNTC", "KO,TNTC"), c("Bug,Time,Value,Remark", "EV,0,1.5E+08,TNTC", "mut,0,2.5E+08,ND"),
+              c("Sample,Treatment,Time,CFU", "WT,PBS,0,1.5E+08", "WT,phage,0,TNTC", "KO,phage,0,TNTC"))
+want <- list(c("Strain", ""), c("Bug", "Value"), c("Sample", "CFU"))
+for (k in seq_along(stays)) {
+  imp <- import_cfu_file(tmp_file(stays[[k]]), "l.csv")
+  ok(paste("still long:", stays[[k]][1]), identical(imp$info$layout, "long") && identical(c(imp$roles$sample, imp$roles$cfu), want[[k]]), c(imp$info$layout, imp$roles$sample, imp$roles$cfu))
+}
+drive(tmp_file(sheets[[1]]), list(col_sample = "Sample", col_conc = "__none__", col_time = "Time (min)", col_rep = "Replicate", col_cfu = "CFU"), list(plot_mode = "combined"), {
+  ok("in the app: WT and KO are the samples, KO at 2.5e6, and three wells are counted as not numbers",
+     identical(levels(cfu_data()$sample), c("WT", "KO")) && near(cfu_data()$cfu[cfu_data()$sample == "KO"], 2.5e6) && dropped_rows()$non_numeric == 3, levels(cfu_data()$sample))
+})
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

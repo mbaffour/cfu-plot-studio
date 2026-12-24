@@ -1486,8 +1486,30 @@ column_is_numeric_like <- function(x) {
   if (is.logical(x) || inherits(x, c("Date", "POSIXt"))) return(FALSE)
   filled <- !is.na(x) & nzchar(trimws(as.character(x)))
   if (!any(filled)) return(FALSE)
-  is_number <- if (is.null(attr(x, "mixed_marks"))) !is.na(count_values(x)) else !is.na(decimal_mark_evidence(x))
-  mean(is_number[filled]) >= 0.5
+  mean(number_cells(x)[filled]) >= 0.5
+}
+
+# Which cells hold a number, also in a column whose decimal mark cannot be settled.
+number_cells <- function(x) {
+  if (is.null(attr(x, "mixed_marks"))) !is.na(count_values(x)) else !is.na(decimal_mark_evidence(x))
+}
+
+# What is written where a plate could not be counted: TNTC, TFTC, TMTC, ND, "too many",
+# "<30", ">300". No strain or treatment is called that.
+UNCOUNTED_PATTERN <- paste0(
+  "^(?:(?:tntc|tftc|tmtc)(?:[^a-z0-9].*)?|too (?:many|numerous|few)(?: to count)?|uncountable|",
+  "n[./]?d\\.?|not (?:determined|detected|counted|done)|[<>]=? *[0-9][0-9.,]*(?:e[+-]?[0-9]+)?)$")
+uncounted_cells <- function(x) {
+  if (!is.character(x)) return(rep(FALSE, length(x)))
+  grepl(UNCOUNTED_PATTERN, trimws(x), ignore.case = TRUE, perl = TRUE)
+}
+# A text column in which every filled cell is a number or one of those is a column of
+# counts, however few the numbers are.
+column_is_counts_with_gaps <- function(x) {
+  if (!is.character(x)) return(FALSE)
+  filled <- !is.na(x) & nzchar(trimws(x))
+  gaps <- uncounted_cells(x)
+  any(gaps) && all((number_cells(x) | gaps)[filled])
 }
 
 column_is_empty <- function(x) all(is.na(x) | !nzchar(trimws(as.character(x))))
@@ -1540,7 +1562,8 @@ sample_header_base <- function(h) {
   trimws(sub("[ ._-]+(?:bio[ ._-]*)?(?:rep|replicate)[ ._-]*\\d+$", "", trimws(h), ignore.case = TRUE, perl = TRUE))
 }
 
-# Step 2: one row per column -- is it empty, is it numbers, what its header says.
+# Step 2: one row per column -- is it empty, is it numbers, what its header says,
+# and whether it holds plates that could not be counted, which no id column does.
 classify_table_columns <- function(df) {
   nm <- names(df)
   nm[is.na(nm)] <- ""
@@ -1550,8 +1573,14 @@ classify_table_columns <- function(df) {
     empty = vapply(df, column_is_empty, logical(1), USE.NAMES = FALSE),
     numeric = vapply(df, column_is_numeric_like, logical(1), USE.NAMES = FALSE),
     role = vapply(nm, header_role, character(1), USE.NAMES = FALSE),
+    uncounted = vapply(df, function(x) any(uncounted_cells(x)), logical(1), USE.NAMES = FALSE),
     stringsAsFactors = FALSE
   )
+  # In a wide table a strain that overgrew is a column of mostly TNTC: still a sample,
+  # not a list of names. Only here, where the layout is decided; guess_roles() keeps
+  # asking for the counts of a long table whose header does not name them.
+  out$numeric <- out$numeric | (out$role %in% c("", "sample", "cfu") &
+    vapply(df, column_is_counts_with_gaps, logical(1), USE.NAMES = FALSE))
   # A first column with no header, beside named columns, is the row labels of
   # a wide table (times or doses down the side), never a sample of its own --
   # unless it just counts the rows (what write.csv() adds), which labels nothing.
@@ -1587,7 +1616,8 @@ plan_table_layout <- function(df, layout = "auto") {
   if (any(named_sample)) {
     others <- live$pos[live$numeric & !is_id & !named_sample]
     others_small <- length(others) > 0 && all(vapply(others, small_whole, logical(1)))
-    is_id[named_sample] <- vapply(live$pos[named_sample], small_whole, logical(1)) & !others_small
+    is_id[named_sample] <- vapply(live$pos[named_sample], small_whole, logical(1)) & !others_small &
+      !live$uncounted[named_sample]
   }
   ids <- live[is_id, , drop = FALSE]
   values <- live[!is_id, , drop = FALSE]            # numeric, and not named as an id
@@ -1650,7 +1680,7 @@ plan_table_layout <- function(df, layout = "auto") {
   # equally often (a replicate, a time, a dose) beside measurements -- are the
   # id columns of a long table. A sample that was sterilised (a column of
   # zeros) is not that: it does not cycle through a set of values.
-  id_like <- vapply(values$pos, function(p) {
+  id_like <- !values$uncounted & vapply(values$pos, function(p) {
     v <- count_values(df[[p]])
     v <- v[!is.na(v)]
     counts <- table(v)

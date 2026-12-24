@@ -86,6 +86,7 @@ A wide table is reshaped to the long one before the column menus, which then sho
 reshaped columns (`Sample`, `Replicate`, `CFU`, and any leading column the table had)
 already assigned. A leading column is kept as the time when its header looks like time,
 otherwise as the treatment. Blank cells are plates that were not counted, never zeros.
+A column of `TNTC`, `ND` or `>300` with few or no numbers is still a sample (or a replicate).
 With time in a column and no treatment, choosing that column as the *Treatment* instead
 puts time on the x axis with the samples side by side.
 

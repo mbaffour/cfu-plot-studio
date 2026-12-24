@@ -37,8 +37,14 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   such as `TNTC`, whether text is the smaller or the larger part of the column. `1,400,000` beside a
   `TNTC` was dropped as not a number and is now 1.4e6; `15.000` meaning 15000 in a decimal-comma file
   was read as 15 and is now 15000, with a note in the banner. A column whose header does not name
-  counts is read the same way once it is chosen as the CFU column. In a wide table a sample column
-  that is mostly text is still not recognised as a sample.
+  counts is read the same way once it is chosen as the CFU column.
+- **Numbers change: wide tables in which a sample or replicate column is mostly, or only, `TNTC`** (also `TFTC`,
+  `TMTC`, `ND`, `too many`, `<30`, `>300`). The column was taken for the sample names, so the other samples' counts
+  were drawn under its cells; it is now read as the sample it is. Example: a sheet `Time, WT, KO` with KO = 2.5E+06
+  and three `TNTC` drew WT's four counts as two samples called "2.5E+06" and "TNTC" and left KO out; it now
+  draws WT with those four counts and KO with one count, 2.5e6, and counts the three `TNTC` wells as not numbers.
+  With the layout set to wide by hand KO became the treatment; that is right now too. A mostly-`TNTC` `Rep 3` had
+  become the treatment, or been left out when the headers were `CFU 1`, `CFU 2`, `CFU 3`.
 - No p value, q value or estimate changes for a file that was read correctly.
 
 ### Fixed

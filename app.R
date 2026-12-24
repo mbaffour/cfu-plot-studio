@@ -64,6 +64,13 @@ size_to_inches <- function(x, units, fallback = NA_real_) {
   if (identical(units, "mm")) x / MM_PER_INCH else x
 }
 
+# Where a figure of this size goes on a slide: centred, never enlarged.
+slide_placement <- function(width, height, slide) {
+  scale <- min(1, slide$width / width, slide$height / height)
+  w <- width * scale; h <- height * scale
+  list(left = (slide$width - w) / 2, top = (slide$height - h) / 2, width = w, height = h, scale = scale)
+}
+
 # Emit a live function's own source into the exported reproducible script, so
 # the script and the app can never drift apart.
 exported_function_source <- function(name) {
@@ -344,6 +351,28 @@ collect_plot_settings <- function(input) {
   out <- lapply(plot_setting_ids, function(id) input[[id]])
   names(out) <- plot_setting_ids
   Filter(function(x) !is.null(x) && length(x) > 0, out)
+}
+
+# Settings whose controls are rebuilt with the data or the axis. A preset's
+# update message reaches the old control, which is then replaced by a new one at
+# its default: a survival preset came back on the wrong baseline, axis and
+# limits, and with replicate matching off, which moves the p values. A preset
+# therefore also hands these to the rebuilt controls.
+rebuilt_setting_ids <- c("surv_baseline", "surv_readout", "surv_scale", "surv_match_replicates", "y_min", "y_max")
+
+# Which y axis the two limit boxes describe; their numbers mean different things.
+axis_kind_of <- function(plot_mode, y_mode) {
+  if (identical(plot_mode, "survival")) "survival" else y_mode %||% "log10"
+}
+
+# What a rebuilt menu shows: the choice in force where it still exists. If
+# everything was selected before, everything is selected now, so a level that
+# has just appeared is not left out. `was` is the menu's previous choices.
+kept_choice <- function(current, was, levels_vec, default, multiple = FALSE) {
+  current <- as.character(unlist(current))
+  if (multiple && length(was) > 0 && setequal(current, was)) return(levels_vec)
+  current <- current[current %in% levels_vec]
+  if (length(current) == 0) default else if (multiple) current else current[1]
 }
 
 # A paper style is a STYLE: on load it leaves alone the settings that belong
@@ -634,6 +663,16 @@ lod_rule_label <- function(lod_mode, lod_value, lod_rule) {
          if (identical(lod_rule, "half")) "LOD/2" else "the LOD",
          " = ", format(v, scientific = FALSE), " CFU (LOD = ",
          format(as.numeric(lod_value), scientific = FALSE), ")")
+}
+
+# Positive counts under the LOD are kept as counted, which can leave them below a
+# zero that was set to the LOD.
+below_lod_sentence <- function(n, lod_value, lod_rule) {
+  paste0(n, if (n == 1) " well has a count" else " wells have a count", " above zero but below the limit of detection (",
+         format(as.numeric(lod_value), scientific = FALSE), "). ", if (n == 1) "It is" else "They are",
+         " plotted and tested as counted, so ", if (n == 1) "it" else "they",
+         " can sit below a zero count, which is set to ", if (identical(lod_rule, "half")) "half of it" else "it",
+         ". Check the limit or the counts.")
 }
 
 # ---------------------------------------------------------------------------
@@ -2956,6 +2995,23 @@ table_summary <- function(dat) {
     relocate(n_technical_measurements, .after = n_biological_replicates)
 }
 
+# Where a click falls within the area of ALL panels, 0-1 from the left and from
+# the bottom, which is what legend.position.inside means. A plot click reports
+# the clicked panel only, so in a figure of three timepoints a click in the last
+# panel used to put the legend in the middle one. Facets are one row of equal
+# panels `gap` pixels apart; `panel` is which one was clicked. NULL if the click
+# carries no geometry.
+click_in_panels <- function(click, panel = 1, n_panels = 1, gap = 0) {
+  rng <- click$range; at <- click$coords_img
+  if (is.null(rng) || is.null(at)) return(NULL)
+  w <- rng$right - rng$left; h <- rng$bottom - rng$top
+  if (!is.finite(w) || !is.finite(h) || w <= 0 || h <= 0) return(NULL)
+  left <- rng$left - (panel - 1) * (w + gap)
+  clamp <- function(v) max(0, min(1, v))
+  list(x = clamp((at$x - left) / (n_panels * w + (n_panels - 1) * gap)),
+       y = clamp((rng$bottom - at$y) / h))
+}
+
 # Stable identity for one statistic label, so a nudge the user applies by
 # dragging survives a re-render, a filter change and a preset round-trip.
 annotation_key <- function(ann) {
@@ -4105,6 +4161,17 @@ legend_text_starter <- function(key_map) {
   out
 }
 
+# What a screen reader says for the preview.
+figure_alt_text <- function(title, key_text) {
+  title <- trimws(title %||% "")
+  trimws(paste0("CFU figure", if (nzchar(title)) paste0(": ", title), ". ", key_text))
+}
+
+# One collapsible group of the sidebar.
+sidebar_section <- function(title, ..., open = FALSE) {
+  tags$details(class = "side-section", open = if (open) NA else NULL, tags$summary(title), ...)
+}
+
 ui <- fluidPage(
   tags$head(tags$style(HTML("
     body {
@@ -5201,30 +5268,57 @@ server <- function(input, output, session) {
     div(class = "lab-tip ok", lapply(notes$text, function(t) div(t)))
   })
 
+  # What a loaded preset still has to hand to the controls that are rebuilt.
+  # Read isolated, and an entry is dropped as soon as its input shows it, so the
+  # user's later choices stand.
+  pending_settings <- reactiveVal(list())
+  observe({
+    p <- pending_settings()
+    ids <- intersect(names(p), rebuilt_setting_ids)
+    same <- function(a, b) identical(as.character(a), as.character(b)) || (length(a) == 1 && is.na(a) && (b %in% "NA" || is.na(b)))
+    done <- vapply(ids, function(id) !is.null(input[[id]]) && isTRUE(same(input[[id]], p[[id]])), logical(1))
+    if (any(done)) pending_settings(p[setdiff(names(p), ids[done])])
+  })
+
+  # Axis limits last typed for each kind of axis, so a change of plot mode that
+  # keeps the axis keeps its limits.
+  axis_limits <- new.env(parent = emptyenv())
+  observeEvent(list(input$y_min, input$y_max), {
+    assign(axis_kind_of(input$plot_mode, input$y_mode), list(y_min = input$y_min, y_max = input$y_max), envir = axis_limits)
+  }, ignoreInit = TRUE)
+  axis_limit_value <- function(id, kind, default) {
+    p <- isolate(pending_settings())
+    if (id %in% names(p) && identical(p$axis_kind, kind)) return(suppressWarnings(as.numeric(p[[id]] %||% NA)))
+    seen <- axis_limits[[kind]]
+    if (is.null(seen)) default else suppressWarnings(as.numeric(seen[[id]] %||% NA))
+  }
+
   output$axis_limit_ui <- renderUI({
+    kind <- axis_kind_of(input$plot_mode, input$y_mode)
     if (identical(input$plot_mode, "survival")) {
       return(tagList(
         selectInput("surv_scale", "Survival axis shown as", choices = c(
           "log10 survival ratio" = "log10",
           "Fold change" = "fold",
           "Percent of baseline" = "percent"
-        ), selected = "log10"),
+        ), selected = kept_choice(isolate(pending_settings())$surv_scale %||% isolate(input$surv_scale), NULL,
+                                  c("log10", "fold", "percent"), "log10")),
         helpText("All three are the same numbers with different tick labels, so switching never rescales the data. Fold change and percent are read on a log spacing, which is why they are not offered on a linear axis."),
-        numericInput("y_min", "Y minimum (log10 ratio)", value = NA),
-        numericInput("y_max", "Y maximum (log10 ratio)", value = NA),
+        numericInput("y_min", "Y minimum (log10 ratio)", value = axis_limit_value("y_min", kind, NA)),
+        numericInput("y_max", "Y maximum (log10 ratio)", value = axis_limit_value("y_max", kind, NA)),
         helpText("Enter log10 ratios: -1 is a 10-fold drop, 0 is no change, 1 is a 10-fold rise.")
       ))
     }
     if (input$y_mode == "raw_log_axis") {
       tagList(
-        numericInput("y_min", "Y minimum (raw CFU)", value = NA),
-        numericInput("y_max", "Y maximum (raw CFU)", value = NA),
+        numericInput("y_min", "Y minimum (raw CFU)", value = axis_limit_value("y_min", kind, NA)),
+        numericInput("y_max", "Y maximum (raw CFU)", value = axis_limit_value("y_max", kind, NA)),
         helpText("For raw CFU on a log axis, enter raw CFU values such as 1e3 or 1e9. Major/minor tick spacing is entered in log10 intervals.")
       )
     } else {
       tagList(
-        numericInput("y_min", "Y minimum (log10 CFU)", value = 0),
-        numericInput("y_max", "Y maximum (log10 CFU)", value = NA),
+        numericInput("y_min", "Y minimum (log10 CFU)", value = axis_limit_value("y_min", kind, 0)),
+        numericInput("y_max", "Y maximum (log10 CFU)", value = axis_limit_value("y_max", kind, NA)),
         helpText("For log10(CFU), enter log10 values such as 0, 8, 10, or 12. Major/minor tick spacing uses the same log10 units.")
       )
     }
@@ -5444,6 +5538,12 @@ server <- function(input, output, session) {
       }
       applied[[id]] <- value
     }
+    rebuilt <- applied[intersect(names(applied), rebuilt_setting_ids)]
+    if (length(rebuilt) > 0) {
+      rebuilt$axis_kind <- axis_kind_of(settings$plot_mode %||% isolate(input$plot_mode),
+                                        settings$y_mode %||% isolate(input$y_mode))
+      pending_settings(rebuilt)
+    }
     if (!is.null(settings$bar_palette) && length(settings$bar_palette) > 0) {
       pal <- unlist(settings$bar_palette)
       for (key in names(pal)) {
@@ -5458,6 +5558,10 @@ server <- function(input, output, session) {
     for (kind in c("samples", "times")) {
       pal <- unlist(settings[[if (identical(kind, "samples")) "sample_palette" else "time_palette"]])
       if (length(pal) > 0 && !is.null(names(pal))) {
+        # Names a preset or paper style colours are the paper's: they stay when
+        # the demo data or a unit label goes.
+        demo_colours[[kind]] <- unlist(demo_colours[[kind]])[setdiff(names(demo_colours[[kind]]), names(pal))]
+        if (identical(kind, "times")) time_labels_now$kept <- union(time_labels_now$kept, names(pal))
         for (nm in names(pal)) {
           reg[[kind]][[nm]] <- as.character(pal[[nm]])
           if (nm %in% lv[[kind]]) updateColourInput(session, colour_input_id(kind, nm), value = as.character(pal[[nm]]))
@@ -5698,14 +5802,15 @@ server <- function(input, output, session) {
     if (is.null(click)) return()
 
     if (identical(mode, "legend")) {
-      dom <- click$domain
-      if (is.null(dom)) return()
-      # Click arrives in data units; legend.position.inside wants panel-relative
-      # 0-1. Clamp so a click outside the panel cannot push the legend off-figure.
-      rel_x <- (click$x - dom$left) / (dom$right - dom$left)
-      rel_y <- (click$y - dom$bottom) / (dom$top - dom$bottom)
-      rel_x <- max(0, min(1, rel_x))
-      rel_y <- max(0, min(1, rel_y))
+      facets <- if (identical(input$plot_mode, "combined")) levels(droplevels(plot_data()$time_min)) else character(0)
+      panel <- match(as.character(click$panelvar1 %||% NA), facets)
+      if (is.na(panel)) { panel <- 1; facets <- character(0) }
+      # theme_classic's panel spacing is half the base font size, in points.
+      at <- click_in_panels(click, panel, max(1, length(facets)),
+                            gap = (input$font_size %||% 11) / 2 / 72 * PREVIEW_PPI)
+      if (is.null(at)) return()
+      rel_x <- at$x
+      rel_y <- at$y
       updateSelectInput(session, "legend_position", selected = "inside")
       updateSliderInput(session, "legend_x", value = round(rel_x, 2))
       updateSliderInput(session, "legend_y", value = round(rel_y, 2))
@@ -5774,6 +5879,23 @@ server <- function(input, output, session) {
 
   # The sample and timepoint names in the loaded data, in level order; empty
   # before the columns are mapped.
+  # Names the demo data put in the registry with the colour it gave them. They
+  # are not samples of the user's, so they leave with the demo unless the user or
+  # a preset has given them a colour of their own.
+  demo_colours <- new.env(parent = emptyenv())
+  observeEvent(input$file, {
+    reg <- colour_registry()
+    for (kind in c("samples", "times")) {
+      given <- unlist(demo_colours[[kind]])
+      untouched <- names(given)[vapply(names(given), function(nm) identical(unname(reg[[kind]][nm]), unname(given[nm])), logical(1))]
+      reg[[kind]] <- reg[[kind]][setdiff(names(reg[[kind]]), untouched)]
+      demo_colours[[kind]] <- NULL
+    }
+    colour_registry(reg)
+  }, priority = 20)
+  # The timepoint labels of the file in use, by their value in the file.
+  time_labels_now <- new.env(parent = emptyenv())
+
   current_levels <- reactive({
     d <- tryCatch(cfu_data(), error = function(e) NULL)
     if (is.null(d)) return(list(samples = character(0), times = character(0)))
@@ -5787,10 +5909,36 @@ server <- function(input, output, session) {
   observeEvent(current_levels(), {
     lv <- current_levels()
     reg <- colour_registry()
+    # Typing a unit relabels every timepoint ("0 h", "0 ho", "0 hou"). The same
+    # timepoints of the same file keep their colours under the new label, and
+    # the old label leaves the registry; without this every pause in the typing
+    # registered another set and the real labels ended up gold and brown.
+    d <- tryCatch(cfu_data(), error = function(e) NULL)
+    if (!is.null(d) && length(lv$times) > 0) {
+      now <- d %>% distinct(raw = as.character(time_raw), label = as.character(time_min))
+      key <- tryCatch(filter_key(), error = function(e) NA_character_)
+      if (identical(time_labels_now$key, key)) {
+        was <- time_labels_now$table
+        for (i in seq_len(nrow(now))) {
+          old <- was$label[match(now$raw[i], was$raw)]
+          if (is.na(old) || identical(old, now$label[i]) || !old %in% names(reg$times)) next
+          if (!now$label[i] %in% names(reg$times)) reg$times[[now$label[i]]] <- reg$times[[old]]
+          if (!old %in% c(now$label, time_labels_now$kept)) reg$times <- reg$times[names(reg$times) != old]
+        }
+      }
+      time_labels_now$key <- key
+      time_labels_now$table <- now
+    }
     new <- list(samples = extend_colour_registry(reg$samples, lv$samples, "samples"),
                 times = extend_colour_registry(reg$times, lv$times, "times"))
-    if (!identical(new, reg)) colour_registry(new)
-  })
+    if (identical(active_source(), "demo")) {
+      for (kind in c("samples", "times")) {
+        added <- setdiff(names(new[[kind]]), names(isolate(colour_registry())[[kind]]))
+        demo_colours[[kind]] <- c(unlist(demo_colours[[kind]]), new[[kind]][added])
+      }
+    }
+    if (!identical(new, isolate(colour_registry()))) colour_registry(new)
+  }, priority = 10)
 
   # Picker -> registry. A picker writes only when its value CHANGES: a picker
   # for a name that left the data keeps its last value in `input`, and that
@@ -6048,6 +6196,8 @@ server <- function(input, output, session) {
       n_affected = length(idx),
       n_substituted = if (identical(mode, "substitute") && !is.na(sub_value)) length(idx) else 0L,
       n_excluded = if (identical(mode, "substitute") && !is.na(sub_value)) 0L else length(idx),
+      n_counted_below = if (identical(mode, "substitute") && !is.na(sub_value))
+        sum(vals > 0 & vals < as.numeric(input$lod_value %||% LOD_DEFAULT), na.rm = TRUE) else 0L,
       wells = if (length(idx) == 0) tibble() else tibble(
         sample = roles$sample[idx],
         treatment = roles$concentration[idx],
@@ -6128,6 +6278,10 @@ server <- function(input, output, session) {
     } else {
       NULL
     }
+    # A counted 20 below an LOD of 100 plots lower than a zero set to the LOD.
+    # The counts are left as entered; the reader has to know.
+    below <- lod_report()$n_counted_below
+    below_tip <- if (below > 0) div(class = "lab-tip warn", below_lod_sentence(below, input$lod_value, input$lod_rule)) else NULL
     # Pairing loses whole replicates in a way the CFU<=0 banner cannot describe:
     # a well can survive the filter and still contribute nothing because its
     # partner did not. Cells that end up empty vanish from the figure entirely.
@@ -6199,6 +6353,7 @@ server <- function(input, output, session) {
       rep_tip,
       tip,
       drop_tip,
+      below_tip,
       pair_tip,
       tags$span(
         style = "display:none;",
@@ -6207,9 +6362,46 @@ server <- function(input, output, session) {
     )
   })
 
+  # The filters are rebuilt whenever the data is re-prepared, which includes
+  # typing a unit or changing the LOD rule. For the same file and columns they
+  # keep the choice in force; a new file starts from its own defaults.
+  filter_memory <- new.env(parent = emptyenv())
+  label_raw <- new.env(parent = emptyenv())
+  filter_key <- function() paste(c(active_source(), input$file$datapath, import_info()$sheet, import_info()$layout,
+                                   unlist(column_mapping())), collapse = "\r")
+  keep_filter <- function(id, levels_vec, default, multiple = FALSE, labels = NULL, raw = NULL) {
+    key <- isolate(filter_key())
+    before <- filter_memory[[id]]
+    current <- isolate(input[[id]])
+    was <- before$levels
+    if (!is.null(labels)) {
+      # Labels carry the unit, so a choice made as "24 min" is found again as
+      # "24 h" through the value in the file.
+      pairs <- !duplicated(as.character(labels)) & nzchar(as.character(labels))
+      for (i in which(pairs)) assign(as.character(labels)[i], as.character(raw)[i], envir = label_raw)
+      relabel <- function(x) {
+        old <- vapply(as.character(x), function(l) if (nzchar(l)) label_raw[[l]] %||% l else l, character(1), USE.NAMES = FALSE)
+        hit <- match(old, as.character(raw))
+        ifelse(is.na(hit), as.character(x), as.character(labels)[hit])
+      }
+      if (length(current) > 0) current <- relabel(current)
+      if (length(was) > 0) was <- relabel(was)
+    }
+    assign(id, list(key = key, levels = levels_vec), envir = filter_memory)
+    preset <- isolate(pending_settings())[[id]]
+    if (any(preset %in% levels_vec)) return(kept_choice(preset, NULL, levels_vec, default, multiple))
+    if (!identical(before$key, key)) return(default)
+    kept_choice(current, was, levels_vec, default, multiple)
+  }
+
   output$filter_ui <- renderUI({
     dat <- data_if_ready(cfu_data())
     if (is.null(dat)) return(NULL)
+    sl <- levels(dat$sample)
+    tlv <- levels(dat$time_min)
+    keep_time <- function(id, choices, default, multiple = FALSE) {
+      keep_filter(id, choices, default, multiple, labels = dat$time_min, raw = dat$time_raw)
+    }
     # With no time column there is one unlabelled timepoint: nothing to choose,
     # so no timepoint menu is offered and nothing is filtered on it.
     no_time <- no_time_column()
@@ -6218,30 +6410,36 @@ server <- function(input, output, session) {
       if (!is.null(refusal)) return(div(class = "lab-tip warn", refusal))
       tl <- survival_time_levels(dat)
       return(tagList(
-        selectizeInput("samples", "Samples to include", choices = levels(dat$sample),
-                       selected = levels(dat$sample), multiple = TRUE),
-        selectInput("surv_baseline", "Baseline timepoint", choices = tl, selected = tl[1]),
-        selectInput("surv_readout", "Readout timepoint", choices = tl, selected = tl[length(tl)]),
+        selectizeInput("samples", "Samples to include", choices = sl,
+                       selected = keep_filter("samples", sl, sl, multiple = TRUE), multiple = TRUE),
+        selectInput("surv_baseline", "Baseline timepoint", choices = tl,
+                    selected = keep_time("surv_baseline", tl, tl[1])),
+        selectInput("surv_readout", "Readout timepoint", choices = tl,
+                    selected = keep_time("surv_readout", tl, tl[length(tl)])),
         helpText("Survival is the readout divided by the baseline within each replicate. Both timepoints are consumed to form the ratio, so there is no timepoint filter in this mode."),
         checkboxInput("surv_match_replicates",
-                      "Replicate labels match across samples and treatments", value = FALSE),
+                      "Replicate labels match across samples and treatments",
+                      value = identical(keep_filter("surv_match_replicates", c("TRUE", "FALSE"), "FALSE"), "TRUE")),
         helpText("Tick this only if replicate 1 of one construct and replicate 1 of another really are the same experiment -- one split culture, one day. When they are, comparisons between constructs and between doses are run as PAIRED tests, which removes day-to-day variation and is markedly more sensitive. When they are not, ticking it invents a pairing and the p values are wrong. Nothing in the CSV can settle this, so it is off by default.")
       ))
     }
     if (input$plot_mode == "combined") {
       tagList(
-        selectizeInput("samples", "Samples to include", choices = levels(dat$sample), selected = levels(dat$sample), multiple = TRUE),
-        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        selectizeInput("samples", "Samples to include", choices = sl,
+                       selected = keep_filter("samples", sl, sl, multiple = TRUE), multiple = TRUE),
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = tlv,
+                                     selected = keep_time("times", tlv, tlv, multiple = TRUE), multiple = TRUE)
       )
     } else if (input$plot_mode == "sample_both") {
       tagList(
-        selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        selectInput("single_sample", "Sample/vector", choices = sl, selected = keep_filter("single_sample", sl, sl[1])),
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = tlv,
+                                     selected = keep_time("times", tlv, tlv, multiple = TRUE), multiple = TRUE)
       )
     } else {
       tagList(
-        selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        if (!no_time) selectInput("single_time", "Timepoint", choices = levels(dat$time_min), selected = levels(dat$time_min)[1])
+        selectInput("single_sample", "Sample/vector", choices = sl, selected = keep_filter("single_sample", sl, sl[1])),
+        if (!no_time) selectInput("single_time", "Timepoint", choices = tlv, selected = keep_time("single_time", tlv, tlv[1]))
       )
     }
   })
@@ -6251,12 +6449,26 @@ server <- function(input, output, session) {
     if (is.null(dat)) return(NULL)
     # No treatment column, no control to choose.
     if (no_treatment_column()) return(NULL)
-    selectInput("control_concentration", "Control treatment", choices = levels(dat$concentration_label), selected = levels(dat$concentration_label)[1])
+    cl <- levels(dat$concentration_label)
+    selectInput("control_concentration", "Control treatment", choices = cl,
+                selected = keep_filter("control_concentration", cl, cl[1],
+                                       labels = dat$concentration_label, raw = dat$concentration_raw))
   })
+
+  # Whether each menu has ever held a choice. An empty menu is then the user's
+  # doing and gets a sentence; before that it is a menu still being built.
+  menu_filled <- reactiveValues(samples = FALSE, times = FALSE)
+  observeEvent(input$samples, menu_filled$samples <- TRUE)
+  observeEvent(input$times, menu_filled$times <- TRUE)
+  need_choice <- function(id, message) {
+    validate(need(length(input[[id]]) > 0 || !isTRUE(menu_filled[[id]]), message))
+  }
 
   filtered_data <- reactive({
     dat <- cfu_data()
     no_time <- no_time_column()
+    if (input$plot_mode %in% c("combined", "survival")) need_choice("samples", "Choose at least one sample.")
+    if (input$plot_mode %in% c("combined", "sample_both") && !no_time) need_choice("times", "Choose at least one timepoint.")
     # A filter still holding the previous file's names is not ready, exactly
     # like a stale column mapping: wait for the menus rather than report that
     # no rows remain.
@@ -6436,6 +6648,10 @@ server <- function(input, output, session) {
                "Excluding them biases a log-reduction towards the null; consider LOD substitution. ",
                "The affected wells are listed in the manifest and in lod_wells.csv.")
       ),
+      if (lod$n_counted_below > 0) add_check(
+        "Counts below the limit of detection", FALSE, "",
+        below_lod_sentence(lod$n_counted_below, input$lod_value, input$lod_rule)
+      ),
       add_check(
         "Replicate groups",
         nrow(rep_counts) > 0 && min(rep_counts$n_reps, na.rm = TRUE) >= 2,
@@ -6599,7 +6815,8 @@ server <- function(input, output, session) {
     { g <- current_grob(); if (inherits(g, "gtable")) { grid::grid.newpage(); grid::grid.draw(g) } else g },
     width = function() round(export_width() * PREVIEW_PPI),
     height = function() round(export_height() * PREVIEW_PPI),
-    res = PREVIEW_PPI
+    res = PREVIEW_PPI,
+    alt = reactive(figure_alt_text(input$plot_title, tryCatch(legend_text(), error = function(e) "")))
   )
 
   # --- Legend key ------------------------------------------------------------
@@ -6750,7 +6967,12 @@ server <- function(input, output, session) {
 
   add_plot_slide <- function(doc, plot_obj) {
     doc <- officer::add_slide(doc, layout = "Blank", master = "Office Theme")
-    if (isTRUE(input$ppt_editable) && requireNamespace("rvg", quietly = TRUE)) {
+    # At the export size and centred, so the slide has the proportions and the
+    # text size of every other export. Only a figure larger than the slide is
+    # scaled down, and then as an image, so its text shrinks with it.
+    place <- slide_placement(export_width(), export_height(), officer::slide_size(doc))
+    where <- officer::ph_location(left = place$left, top = place$top, width = place$width, height = place$height)
+    if (place$scale == 1 && isTRUE(input$ppt_editable) && requireNamespace("rvg", quietly = TRUE)) {
       # rvg::dml(ggobj=) only accepts a ggplot. A pinned panel is a gtable, so
       # it is drawn through the code path instead -- still editable vector art.
       vec <- if (inherits(plot_obj, "gtable")) {
@@ -6758,7 +6980,7 @@ server <- function(input, output, session) {
       } else {
         rvg::dml(ggobj = plot_obj)
       }
-      officer::ph_with(doc, vec, location = officer::ph_location_fullsize())
+      officer::ph_with(doc, vec, location = where)
     } else {
       tmp <- tempfile(fileext = ".png")
       # Raster fallback for the static slide: use the figure export DPI, not the
@@ -6771,7 +6993,7 @@ server <- function(input, output, session) {
         units = "in",
         dpi = export_dpi()
       )
-      officer::ph_with(doc, officer::external_img(tmp), location = officer::ph_location_fullsize())
+      officer::ph_with(doc, officer::external_img(tmp), location = where)
     }
   }
 

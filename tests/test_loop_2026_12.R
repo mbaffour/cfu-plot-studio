@@ -339,6 +339,55 @@ drive(pm, MAP, list(), {
 })
 
 # ===========================================================================
+cat("\n-- CFU-R1-08 / CFU-R1-11: rebuilt controls keep the choice in force --\n")
+# ===========================================================================
+picked <- function(html, id) {
+  doc <- xml2::read_html(as.character(html))
+  node <- xml2::xml_find_first(doc, sprintf("//select[@id='%s']", id))
+  if (inherits(node, "xml_missing")) xml2::xml_attr(xml2::xml_find_first(doc, sprintf("//input[@id='%s']", id)), "value")
+  else xml2::xml_attr(xml2::xml_find_all(node, ".//option[@selected]"), "value")
+}
+drive(grid3, MAP, list(), {
+  output$filter_ui
+  session$setInputs(samples = c("A", "C"), times = "120 min")
+  session$setInputs(time_unit = "h")
+  h <- output$filter_ui$html
+  ok("typing a unit keeps the sample and timepoint selection", identical(picked(h, "samples"), c("A", "C")) && identical(picked(h, "times"), "120 h"),
+     c(picked(h, "samples"), picked(h, "times")))
+  session$setInputs(times = "120 h", plot_mode = "survival")
+  ok("so does changing the plot mode", identical(picked(output$filter_ui$html, "samples"), c("A", "C")))
+  session$setInputs(plot_mode = "combined", y_max = 12)
+  session$setInputs(plot_mode = "sample_both")
+  ok("the y limits stay when the axis is the same", identical(picked(output$axis_limit_ui$html, "y_max"), "12"))
+  session$setInputs(y_mode = "raw_log_axis")
+  ok("and are not carried to an axis in other units", !identical(picked(output$axis_limit_ui$html, "y_max"), "12"))
+  session$setInputs(y_mode = "log10", plot_mode = "combined", samples = levels(cfu_data()$sample))
+  d4 <- grid3; d4$Sample[d4$Sample == "C"] <- "D"
+  session$setInputs(file = list(datapath = tmp_csv(d4), name = "other.csv"))
+  ok("a new file starts with everything selected", identical(picked(output$filter_ui$html, "samples"), c("A", "B", "D")))
+})
+ok("a selection of everything stays everything when a level appears",
+   identical(kept_choice(c("A", "B"), c("B", "A"), c("A", "B", "C"), "x", TRUE), c("A", "B", "C")))
+survival_preset <- tempfile(fileext = ".json")
+jsonlite::write_json(list(settings = list(plot_mode = "survival", surv_scale = "percent", surv_baseline = "30 min", surv_readout = "120 min",
+                                          surv_match_replicates = TRUE, y_min = -4, y_max = 1)), survival_preset, auto_unbox = TRUE)
+three_times <- bind_rows(grid3, transform(grid3[grid3$Time == 0, ], Time = 30))
+drive(three_times, MAP, list(), {
+  output$filter_ui; output$axis_limit_ui
+  session$setInputs(preset_file = list(datapath = survival_preset, name = "p.json"))
+  session$setInputs(plot_mode = "survival")
+  f <- output$filter_ui$html; a <- output$axis_limit_ui$html
+  ok("a survival preset reaches the rebuilt controls: baseline, scale, limits",
+     identical(picked(f, "surv_baseline"), "30 min") && identical(picked(a, "surv_scale"), "percent") &&
+       identical(c(picked(a, "y_min"), picked(a, "y_max")), c("-4", "1")), c(picked(f, "surv_baseline"), picked(a, "surv_scale"), picked(a, "y_min")))
+  ok("and replicate matching, which moves the p values", grepl('id="surv_match_replicates"[^>]*checked', f))
+  session$setInputs(surv_baseline = "30 min", surv_readout = "120 min", surv_scale = "percent", surv_match_replicates = TRUE)
+  z <- output$download_all; ex <- tempfile(); dir.create(ex); utils::unzip(z, exdir = ex)
+  pre <- jsonlite::read_json(file.path(ex, "plot_preset.json"))$settings
+  ok("the bundle's preset carries the colours by name", all(c("sample_palette", "time_palette") %in% names(pre)) && setequal(names(pre$sample_palette), c("A", "B", "C")))
+})
+
+# ===========================================================================
 cat("\n-- CFU-R1-09: JSON that is not a preset --\n")
 # ===========================================================================
 json <- function(txt) jsonlite::read_json(tmp_file(txt, ".json"), simplifyVector = TRUE)
@@ -354,6 +403,73 @@ Sys.setenv(CFU_PAPER_STYLE = tmp_file("[1,2,3]", ".json"))
 r <- tryCatch({ shiny::testServer(app, { session$flushReact(); session$elapse(10); bad_status <<- paper_style_status() }); TRUE }, error = function(e) conditionMessage(e))
 ok("a damaged paper style no longer stops the app at start", isTRUE(r) && grepl("damaged", bad_status), c(r, bad_status))
 Sys.setenv(CFU_PAPER_STYLE = file.path(tempdir(), "no_paper_style.json"))
+
+# ===========================================================================
+cat("\n-- CFU-R1-12: the colour registry holds the user's names only --\n")
+# ===========================================================================
+f3 <- tmp_csv(grid3)
+shiny::testServer(app, {
+  do.call(session$setInputs, base_settings)
+  session$setInputs(col_sample = "Group", col_conc = "Treatment", col_time = "Timepoint", col_rep = "Replicate", col_bio_rep = "__same__", col_cfu = "CFU")
+  ok("the demo colours its strains blue and vermillion", identical(unname(colour_registry()$samples), okabe_ito[1:2]))
+  session$setInputs(file = list(datapath = f3, name = "g.csv")); do.call(session$setInputs, MAP)
+  reg <- colour_registry()
+  ok("the first uploaded strain is blue, and the demo's names are gone", identical(names(reg$samples), c("A", "B", "C")) && identical(unname(reg$samples), okabe_ito[1:3]), names(reg$samples))
+  before <- unname(reg$times)
+  for (u in c("h", "ho", "hou", "hour", "hours")) session$setInputs(time_unit = u)
+  reg <- colour_registry()
+  ok("typing a unit letter by letter leaves two timepoints, in their own colours", identical(names(reg$times), c("0 hours", "120 hours")) && identical(unname(reg$times), before), names(reg$times))
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-13: a click lands where it was made --\n")
+# ===========================================================================
+click <- function(x, y, left) list(coords_img = list(x = x, y = y), range = list(left = left, right = left + 200, top = 50, bottom = 350))
+at <- click_in_panels(click(720, 125, 520), panel = 3, n_panels = 3, gap = 10)     # panels at 100, 310, 520; right edge 720
+ok("the right edge of the last of three panels is 1, not 0.5", near(c(at$x, at$y), c(1, 0.75)))
+at <- click_in_panels(click(410, 350, 310), panel = 2, n_panels = 3, gap = 10)
+ok("the middle of the middle panel is 0.5", near(c(at$x, at$y), c(0.5, 0)))
+ok("one panel works as before", near(unlist(click_in_panels(click(200, 200, 100))), c(0.5, 0.5)))
+
+# ===========================================================================
+cat("\n-- CFU-R1-15: an empty selection says what to do --\n")
+# ===========================================================================
+drive(grid3, MAP, list(), {
+  session$setInputs(samples = NULL)
+  r <- tryCatch(current_plot(), error = function(e) conditionMessage(e))
+  ok("no sample", identical(r, "Choose at least one sample."), r)
+  session$setInputs(samples = "A", times = NULL)
+  r <- tryCatch(current_plot(), error = function(e) conditionMessage(e))
+  ok("no timepoint", identical(r, "Choose at least one timepoint."), r)
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-16: PowerPoint keeps the figure's size --\n")
+# ===========================================================================
+sl <- list(width = 10, height = 7.5)
+ok("8.2 x 4.8 in goes on at 8.2 x 4.8, centred", identical(lapply(slide_placement(8.2, 4.8, sl), round, 6), list(left = .9, top = 1.35, width = 8.2, height = 4.8, scale = 1)))
+big <- slide_placement(20, 10, sl)
+ok("a larger figure is scaled in proportion", near(c(big$width, big$height), c(10, 5)) && near(big$scale, .5))
+if (requireNamespace("officer", quietly = TRUE)) drive(grid3, MAP, list(), {
+  ex <- tempfile(); dir.create(ex); utils::unzip(output$download_pptx, exdir = ex)
+  xml <- paste(readLines(file.path(ex, "ppt/slides/slide1.xml"), warn = FALSE), collapse = "")
+  ok("the slide XML says so", grepl('<a:off x="822960" y="1234440"/><a:ext cx="7498080" cy="4389120"/>', gsub("\\s*(<a:(ext|off))", "\\1", xml), fixed = TRUE))
+})
+
+# ===========================================================================
+cat("\n-- CFU-R1-22, 23, 24: counts below the LOD, tick labels, alt text --\n")
+# ===========================================================================
+low <- grid3[grid3$Sample == "A", ]; low$CFU[1:3] <- c(20, 100, 0)
+drive(low, MAP, list(lod_mode = "substitute", lod_value = 100), {
+  qa <- figure_qa(); row <- qa[qa$check == "Counts below the limit of detection", ]
+  ok("a counted 20 under an LOD of 100 is pointed out, once", nrow(row) == 1 && row$status == "Review" && grepl("^1 well has a count above zero but below", row$details), row$details)
+  ok("and left as counted", 20 %in% cfu_data()$cfu)
+})
+drive(low, MAP, list(), ok("with no LOD set there is nothing to point out", !"Counts below the limit of detection" %in% figure_qa()$check))
+ok("half-log ticks read 0.316x and 31.6%", identical(survival_scale_labeller("fold")(c(-.5, 0, 1)), c("0.316x", "1x", "10x")) &&
+     identical(survival_scale_labeller("percent")(c(-.5, 0, -3)), c("31.6%", "100%", "0.1%")))
+drive(grid3, MAP, list(plot_title = "Phage kill"), ok("the preview's alt text names the figure and its groups",
+     grepl("Phage kill", output$cfu_plot$alt) && grepl("A (blue", output$cfu_plot$alt, fixed = TRUE), output$cfu_plot$alt))
 
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

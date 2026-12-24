@@ -1066,27 +1066,28 @@ detect_csv_format <- function(path) {
 #                1234 or 1.234, and the cell alone cannot say which
 #   ""           a number with no mark
 #   NA           not a number
+# Whole-column steps, no function call per cell: a sheet of 20,000 rows goes through
+# here several times.
 decimal_mark_evidence <- function(x) {
   x <- trimws(as.character(x))
-  x[is.na(x)] <- ""
-  m <- regmatches(x, regexec("^[+-]?([0-9.,]*)([eE][+-]?[0-9]+)?$", x))
-  vapply(m, function(z) {
-    if (length(z) == 0 || !grepl("[0-9]", z[2])) return(NA_character_)
-    body <- z[2]; has_exp <- nzchar(z[3])
-    dots <- lengths(regmatches(body, gregexpr(".", body, fixed = TRUE)))
-    commas <- lengths(regmatches(body, gregexpr(",", body, fixed = TRUE)))
-    if (dots + commas == 0) return("")
-    if (dots > 0 && commas > 0) {
-      last <- sub("^.*([.,])[0-9]*$", "\\1", body)
-      if ((last == "." && dots > 1) || (last == "," && commas > 1)) return(NA_character_)
-      return(last)
-    }
-    mark <- if (dots > 0) "." else ","
-    if (dots + commas > 1) {
-      return(if (grepl("^[0-9]{1,3}([.,][0-9]{3})+$", body)) setdiff(c(".", ","), mark) else NA_character_)
-    }
-    if (has_exp || !grepl("^[1-9][0-9]{0,2}[.,][0-9]{3}$", body)) mark else paste0("?", mark)
-  }, character(1))
+  out <- rep(NA_character_, length(x))
+  at <- which(grepl("^[+-]?[0-9.,]*([eE][+-]?[0-9]+)?$", x) & grepl("[0-9]", sub("[eE].*$", "", x)))
+  if (length(at) == 0) return(out)
+  has_exp <- grepl("[eE]", x[at])
+  body <- sub("^[+-]", "", sub("[eE].*$", "", x[at]))
+  dots <- nchar(gsub("[^.]", "", body))
+  commas <- nchar(gsub("[^,]", "", body))
+  mark <- ifelse(dots > 0, ".", ",")                # the only mark, where there is one kind
+  other <- ifelse(dots > 0, ",", ".")
+  last <- sub("^.*([.,])[0-9]*$", "\\1", body)      # the later one, where there are both
+  last_repeats <- (last == "." & dots > 1) | (last == "," & commas > 1)
+  grouped <- grepl("^[0-9]{1,3}([.,][0-9]{3})+$", body)
+  two_ways <- !has_exp & grepl("^[1-9][0-9]{0,2}[.,][0-9]{3}$", body)
+  out[at] <- ifelse(dots + commas == 0, "",
+             ifelse(dots > 0 & commas > 0, ifelse(last_repeats, NA_character_, last),
+             ifelse(dots + commas > 1, ifelse(grouped, other, NA_character_),
+             ifelse(two_ways, paste0("?", mark), mark))))
+  out
 }
 
 # A number written with `mark` as the decimal, as R writes it: 1.234,5 -> 1234.5.

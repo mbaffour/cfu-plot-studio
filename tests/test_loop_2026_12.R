@@ -705,5 +705,40 @@ ok("a column the figure does not use cannot refuse the file", isTRUE(notes$ok) &
 dose <- import_cfu_file(tmp_file(c("Sample;Dose;CFU", "A;0.5;1e8", "A;0,5;2e8")), "n.csv")
 ok("a dose column with both marks still is: 0.5 and 0,5 would be two doses", !dose$ok && grepl("'Dose' mixes", dose$message), dose$message)
 
+# ===========================================================================
+cat("\n-- CFU-V2-03: reading the decimal mark column by column, not cell by cell --\n")
+# ===========================================================================
+# The rule as it was first written, one cell at a time. The whole-column version
+# must say the same of every cell.
+one_cell <- function(x) {
+  z <- regmatches(x, regexec("^[+-]?([0-9.,]*)([eE][+-]?[0-9]+)?$", x))[[1]]
+  if (length(z) == 0 || !grepl("[0-9]", z[2])) return(NA_character_)
+  body <- z[2]; ch <- strsplit(body, "")[[1]]
+  dots <- sum(ch == "."); commas <- sum(ch == ",")
+  if (dots + commas == 0) return("")
+  if (dots > 0 && commas > 0) {
+    last <- tail(ch[ch %in% c(".", ",")], 1)
+    return(if (sum(ch == last) > 1) NA_character_ else last)
+  }
+  mark <- if (dots > 0) "." else ","
+  if (dots + commas > 1) return(if (grepl("^[0-9]{1,3}([.,][0-9]{3})+$", body)) setdiff(c(".", ","), mark) else NA_character_)
+  if (nzchar(z[3]) || !grepl("^[1-9][0-9]{0,2}[.,][0-9]{3}$", body)) mark else paste0("?", mark)
+}
+cell_by_cell <- function(x) { x <- trimws(x); x[is.na(x)] <- ""; vapply(x, one_cell, "", USE.NAMES = FALSE) }
+short <- unlist(lapply(1:4, function(k) do.call(paste0, expand.grid(rep(list(c("0", "5", ".", ",", "E", "-", "T")), k), stringsAsFactors = FALSE))))
+set.seed(20261224)
+longer <- replicate(8000, paste(sample(c(0:9, 0:9, ".", ".", ",", ",", "E", "-"), sample(5:13, 1), TRUE), collapse = ""))
+odd <- c(NA, "", " 1,5 ", "\t12", "TNTC", "1.234", "12.345", "0.125", "1,234,567", "1.234.567", "1.234,5", "1,234.5", "1.5e+08", "1,234E5", "<100", "+7", "-.")
+cells <- c(short, longer, odd)
+ok(sprintf("%d cells: every short one, random longer ones and odd ones, are read as before", length(cells)), length(cells) > 10000 &&
+     identical(decimal_mark_evidence(cells), cell_by_cell(cells)), head(cells[!mapply(identical, decimal_mark_evidence(cells), cell_by_cell(cells))]))
+ok("each kind of answer is among them", setequal(unique(cell_by_cell(cells)), c(NA, "", ".", ",", "?.", "?,")))
+ok("an empty column is an empty answer", identical(decimal_mark_evidence(character(0)), character(0)))
+# As a ratio, because the machine's own speed does not matter. It was about 50 times when written.
+many <- sprintf("%.5E", 10^runif(20000, 5, 9))
+cpu <- function(expr) sum(system.time(expr)[1:2])
+slow <- cpu(cell_by_cell(many)); fast <- min(replicate(3, cpu(decimal_mark_evidence(many))))
+ok("20,000 different counts take at most a fifth of the time", fast < slow / 5, c(slow, fast))
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

@@ -1199,7 +1199,7 @@ check_bundle <- function(f, layout_line, none_line, reshaped) {
   mj <- jsonlite::read_json(file.path(ex, "analysis_manifest.json"))
   ok("   the manifest JSON does too",
      grepl(sub("^.*: +", "", sub(" \\(.*$", "", layout_line)), mj$import$table_layout, fixed = TRUE) &&
-       identical(mj$import$file, f) && identical(mj$app_version, "0.4.1") &&
+       identical(mj$import$file, f) && identical(mj$app_version, "0.4.2") &&
        grepl(sub("^.*: ", "", none_line), mj$import$roles_set_to_none, fixed = TRUE),
      paste(mj$import$table_layout, mj$import$roles_set_to_none))
   pj <- jsonlite::read_json(file.path(ex, "plot_preset.json"))
@@ -1239,10 +1239,10 @@ if (requireNamespace("zip", quietly = TRUE) && requireNamespace("jsonlite", quie
                "Roles with no column: treatment, time", reshaped = TRUE)
 } else skip("the bundle", "zip or jsonlite is not installed")
 
-cat("\n-- B9. the version is 0.4.1 everywhere it lives --\n")
-ok("APP_VERSION", identical(APP_VERSION, "0.4.1"))
-ok("CITATION.cff", any(grepl("^version: \"0.4.1\"", readLines("CITATION.cff", warn = FALSE))))
-ok("README.md", any(grepl("Version 0.4.1", readLines("README.md", warn = FALSE), fixed = TRUE)))
+cat("\n-- B9. the version is 0.4.2 everywhere it lives --\n")
+ok("APP_VERSION", identical(APP_VERSION, "0.4.2"))
+ok("CITATION.cff", any(grepl("^version: \"0.4.2\"", readLines("CITATION.cff", warn = FALSE))))
+ok("README.md", any(grepl("Version 0.4.2", readLines("README.md", warn = FALSE), fixed = TRUE)))
 ok("CHANGELOG.md", any(grepl("^## 0\\.4\\.1 .* 2026-11-30", readLines("CHANGELOG.md", warn = FALSE))))
 
 unlink(work, recursive = TRUE)

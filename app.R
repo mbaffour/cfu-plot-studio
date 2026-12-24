@@ -15,7 +15,7 @@ demo_file <- "dummy_cfu_example.csv"
 # code that produced it is not reproducible, so this constant is the single
 # source of truth for the UI footer, the manifest, the bundle README and
 # CITATION.cff -- bump all of them together.
-APP_VERSION <- "0.4.1"
+APP_VERSION <- "0.4.2"
 
 # Git SHA of the working tree, when the app is run from a checkout. Absent in a
 # plain download, which is why it is optional rather than part of APP_VERSION.
@@ -1104,13 +1104,15 @@ plan_decimal_marks <- function(text, default = ".", dialect = "comma") {
   notes <- character(0)
   pointed <- which(numeric_like & marks == "." & vapply(ev, function(e) any(e %in% c(".", "?.")), logical(1)))
   comma <- which(numeric_like & marks == "," & vapply(ev, function(e) any(e %in% c(",", "?,")), logical(1)))
-  one <- function(j, mark) {
+  # Quote the count column when it is one of them: that is the number that matters.
+  one <- function(cols, mark) {
+    j <- c(cols[vapply(nm[cols], function(n) identical(header_role(n), "cfu"), logical(1))], cols)[1]
     cell <- trimws(text[[j]][which(ev[[j]] %in% c(mark, paste0("?", mark)))[1]])
     paste0("'", cell, "' in '", nm[j], "' is ", format(as.numeric(canonical_number_text(cell, mark)), digits = 7))
   }
-  if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma[1], ","), ")."))
+  if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma, ","), ")."))
   if (length(pointed) > 0 && (identical(default, ",") || length(comma) > 0)) {
-    notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed[1], "."), ")",
+    notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed, "."), ")",
                              if (identical(dialect, "semicolon")) ", although the file is semicolon-separated" else "", "."))
   }
   # 1.234 with nothing else in its column to settle it.
@@ -3616,8 +3618,8 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       n_caption, " (",
       if (length(unique(wells_per_group)) == 1) wells_per_group[1]
       else paste0(min(wells_per_group), "-", max(wells_per_group)),
-      " technical measurements, averaged on the log10 scale before testing",
-      if ("n_wells" %in% names(sumdat)) " and for the bars and error bars",
+      " technical measurements, averaged on the log10 scale ",
+      if ("n_wells" %in% names(sumdat)) "for the bars, the error bars and the tests" else "before testing",
       if ("n_wells" %in% names(sumdat) && isTRUE(input$show_points)) "; each point is one measurement",
       ")"
     )
@@ -4309,8 +4311,8 @@ ui <- fluidPage(
       justify-content: space-between;
       gap: 28px;
       align-items: center;
-      margin: 18px 0 18px;
-      padding: 28px 32px;
+      margin: 10px 0 12px;
+      padding: 12px 20px;
       background:
         linear-gradient(135deg, rgba(255, 255, 255, 0.98), rgba(236, 246, 243, 0.94)),
         linear-gradient(90deg, rgba(80, 126, 132, 0.08), rgba(198, 90, 82, 0.08));
@@ -4339,7 +4341,7 @@ ui <- fluidPage(
     .app-title {
       margin: 0 0 8px;
       color: #132f36;
-      font-size: 34px;
+      font-size: 24px;
       line-height: 1.12;
       font-weight: 800;
       letter-spacing: 0;
@@ -4347,8 +4349,8 @@ ui <- fluidPage(
     .app-subtitle {
       max-width: 760px;
       color: #415d61;
-      margin: 0 0 15px;
-      font-size: 15px;
+      margin: 0 0 8px;
+      font-size: 14px;
       line-height: 1.5;
     }
     .hero-badges {
@@ -4385,6 +4387,7 @@ ui <- fluidPage(
     .badge-dot.red { background: #d66b63; box-shadow: 0 0 0 3px rgba(214, 107, 99, 0.16); }
     .badge-dot.blue { background: #4c78a8; box-shadow: 0 0 0 3px rgba(76, 120, 168, 0.16); }
     .petri-stage {
+      zoom: 0.5;
       width: 230px;
       min-width: 230px;
       display: flex;
@@ -4475,8 +4478,8 @@ ui <- fluidPage(
     .metric-card {
       position: relative;
       overflow: hidden;
-      min-height: 88px;
-      padding: 13px 14px;
+      min-height: 0;
+      padding: 4px 12px;
       background: #ffffff;
       border: 1px solid rgba(42, 73, 77, 0.10);
       border-radius: 8px;
@@ -4493,15 +4496,15 @@ ui <- fluidPage(
       background: radial-gradient(circle, rgba(106, 166, 161, 0.18), transparent 66%);
     }
     .metric-value {
-      display: block;
+      display: inline-block;
+      margin-right: 6px;
       color: #14363d;
-      font-size: 25px;
+      font-size: 20px;
       line-height: 1.1;
       font-weight: 800;
     }
     .metric-label {
-      display: block;
-      margin-top: 4px;
+      display: inline-block;
       color: #607579;
       font-size: 12px;
       font-weight: 700;
@@ -4510,7 +4513,7 @@ ui <- fluidPage(
     }
     .metric-note {
       display: block;
-      margin-top: 6px;
+      margin-top: 0;
       color: #597071;
       font-size: 12px;
     }
@@ -4651,10 +4654,35 @@ ui <- fluidPage(
       font-size: 12px;
       line-height: 1.42;
     }
+    .side-section { border-top: 1px solid rgba(42, 73, 77, 0.14); padding: 2px 0; }
+    .side-section > summary {
+      display: list-item;
+      cursor: pointer;
+      padding: 9px 2px;
+      color: #17383f;
+      font-size: 14px;
+      font-weight: 800;
+    }
+    .side-section > summary:focus-visible { outline: 3px solid rgba(106, 166, 161, 0.6); }
+    .side-section[open] { padding-bottom: 12px; }
+    .jump-to-figure { display: none; }
+    /* The figure stays in view while the settings beside it are scrolled. */
+    @media (min-width: 768px) {
+      .col-sm-8[role=main] { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; }
+    }
+    @media (max-width: 767px) {
+      .jump-to-figure {
+        display: block; position: sticky; top: 0; z-index: 5; margin: 0 0 8px; padding: 9px 12px;
+        border-radius: 6px; background: #22474f; color: #ffffff; font-weight: 700; text-align: center;
+      }
+    }
     .copy-status { color: #36613a; display: inline-block; margin-left: 8px; min-height: 20px; }
     .qc-ok { color: #2e6b35; font-weight: 600; }
-    /* The preview canvas is the true export geometry, so it must not be
-       stretched to the container width -- it scrolls instead. */
+    /* The preview is drawn at the true export geometry and then shown fitted to
+       the frame, so the whole figure is in view; .actual-size shows it 1:1 and
+       scrolls. It is never enlarged. */
+    .preview-frame:not(.actual-size) .shiny-plot-output { width: fit-content !important; max-width: 100%; }
+    .preview-frame:not(.actual-size) .shiny-plot-output img { max-width: 100%; height: auto; display: block; }
     .preview-frame {
       overflow: auto;
       background:
@@ -4685,7 +4713,7 @@ ui <- fluidPage(
     }
     .canvas-bar .shiny-input-radiogroup { margin-bottom: 0; }
     .canvas-bar label { margin-bottom: 0; }
-    .canvas-hint { color: #536b6f; font-size: 12px; flex: 1 1 260px; }
+    .canvas-hint { color: #536b6f; font-size: 12px; flex: 1 1 150px; }
     .canvas-reset { margin-left: auto; }
     .bundle-row {
       display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
@@ -4716,7 +4744,7 @@ ui <- fluidPage(
     }
     @media (max-width: 720px) {
       .lab-hero { display: block; padding: 22px; }
-      .petri-stage { margin: 18px auto 0; }
+      .petri-stage { display: none; }
       .metric-row { grid-template-columns: 1fr; }
       .overview-top { display: block; }
       .source-chip { margin-top: 8px; }
@@ -4724,6 +4752,13 @@ ui <- fluidPage(
     }
   ")),
   tags$script(HTML("
+    document.addEventListener('click', function(event) {
+      const button = event.target.closest('#preview_scale');
+      if (!button) return;
+      const actual = document.querySelector('.preview-frame').classList.toggle('actual-size');
+      button.setAttribute('aria-pressed', actual ? 'true' : 'false');
+      button.textContent = actual ? 'Fit to the page' : 'Show at actual size';
+    });
     document.addEventListener('click', async function(event) {
       const button = event.target.closest('#copy_legend_text');
       if (!button) return;
@@ -4801,47 +4836,10 @@ ui <- fluidPage(
       )
     )
   ),
-  div(
-    class = "bench-strip",
-    div(
-      class = "bench-card",
-      div(class = "bench-art", div(class = "pipette")),
-      span(class = "bench-title", "Import replicate rows"),
-      p(class = "bench-text", "Map your sample, treatment, time, replicate, and CFU columns without reshaping the file first.")
-    ),
-    div(
-      class = "bench-card",
-      div(
-        class = "bench-art",
-        div(
-          class = "mini-plate",
-          span(style = "--x: 18%; --y: 22%; --c: #6aa6a1;"),
-          span(style = "--x: 58%; --y: 18%; --c: #d66b63;"),
-          span(style = "--x: 42%; --y: 50%; --c: #31535a;"),
-          span(style = "--x: 67%; --y: 62%; --c: #4c78a8;")
-        )
-      ),
-      span(class = "bench-title", "Check the experiment"),
-      p(class = "bench-text", "QC cards flag replicate structure before you trust error bars, comparisons, or exported tables.")
-    ),
-    div(
-      class = "bench-card",
-      div(
-        class = "bench-art",
-        div(
-          class = "mini-bars",
-          span(style = "--h: 22px; --c: #7aa6c2;"),
-          span(style = "--h: 42px; --c: #4c78a8;"),
-          span(style = "--h: 31px; --c: #d66b63;"),
-          span(style = "--h: 54px; --c: #6aa6a1;")
-        )
-      ),
-      span(class = "bench-title", "Export editable figures"),
-      p(class = "bench-text", "Download SVG, PDF, high-DPI PNG, or PowerPoint with editable vector art when rvg is installed.")
-    )
-  ),
   sidebarLayout(
     sidebarPanel(
+      tags$a(class = "jump-to-figure", href = "#figure_area", "Jump to figure"),
+      sidebar_section("Data", open = TRUE,
       fileInput("file", "Upload CFU table (CSV or Excel)", accept = c(".csv", ".tsv", ".txt", ".xlsx", ".xls")),
       # Table layout and the sheet describe the DATA, not the figure: they are
       # rendered by the server and are deliberately not plot settings, so no
@@ -4884,7 +4882,8 @@ ui <- fluidPage(
         "LOD keeps them as censored observations. Either way, the rule, the count and ",
         "the affected wells are written into the QC tab, the manifest and the bundle."
       ),
-      tags$hr(),
+      ),
+      sidebar_section("Plot mode, samples and statistics", open = TRUE,
       selectInput(
         "plot_mode", "Plot mode",
         choices = c(
@@ -4928,7 +4927,8 @@ ui <- fluidPage(
       radioButtons("label_kind", "Statistic label", choices = c("Stars" = "stars", "Exact q values" = "q"), selected = "stars", inline = TRUE),
       checkboxInput("show_ns", "Show ns labels", value = FALSE),
       helpText("Default stats use replicate-level Welch t-tests on log10(CFU). Use emmeans when you want model-based marginal means."),
-      tags$hr(),
+      ),
+      sidebar_section("Y axis, error bars and quick presets",
       selectInput("y_mode", "Y-axis", choices = c("log10(CFU)" = "log10", "Raw CFU on log axis" = "raw_log_axis"), selected = "log10"),
       selectInput("chart_geom", "Mean shown as", choices = c(
         "Bars from zero" = "bar",
@@ -4950,8 +4950,8 @@ ui <- fluidPage(
       tags$hr(),
       actionButton("preset_publication", "Publication preset"),
       actionButton("preset_clean", "Clean no-stats preset"),
-      tags$hr(),
-      h4("Figure size"),
+      ),
+      sidebar_section("Figure size",
       selectInput("size_mode", "Width and height describe", choices = c(
         "The whole figure" = "total",
         "The plot panel only" = "panel"
@@ -4975,7 +4975,8 @@ ui <- fluidPage(
         column(6, actionButton("size_nature_double", "Nature 2-col (183 mm)"))
       ),
       helpText("Switching units converts the numbers, so the physical figure stays the same size. The preview above the export buttons is drawn at exactly this geometry, so the font sizes you see are the font sizes you get."),
-      tags$hr(),
+      ),
+      sidebar_section("Titles, labels and units",
       textInput("plot_title", "Plot title", value = "CFU assay summary"),
       textInput("plot_subtitle", "Plot subtitle", value = DEFAULT_SUBTITLE),
       checkboxInput("show_subtitle", "Show subtitle", value = TRUE),
@@ -4990,6 +4991,8 @@ ui <- fluidPage(
       textInput("time_unit", "Time unit suffix", value = "min"),
       checkboxInput("append_time_unit", "Append unit to numeric time labels", value = TRUE),
       textInput("legend_title", "Legend title", value = ""),
+      ),
+      sidebar_section("Theme, ticks and lines",
       radioButtons("bar_orientation", "Bar orientation", choices = c("Vertical" = "vertical", "Horizontal" = "horizontal"), selected = "vertical", inline = TRUE),
       selectInput("plot_theme", "Plot theme", choices = c(
         "Classic journal axes" = "classic",
@@ -5013,6 +5016,8 @@ ui <- fluidPage(
       colourInput("bar_outline_color", "Bar/point outline color", value = "#262626"),
       sliderInput("bar_outline_width", "Bar outline width", min = 0, max = 1.5, value = 0.25),
       sliderInput("errorbar_width", "Error bar line width", min = 0.2, max = 2, value = 0.55),
+      ),
+      sidebar_section("Colours",
       actionButton("apply_okabe_ito", "Apply Okabe-Ito colorblind palette"),
       helpText("Okabe-Ito is a colorblind-safe qualitative palette (Wong 2011). Applies to sample, time, and single-bar colors."),
       helpText("Colours belong to sample and timepoint NAMES, so a strain keeps its colour in every figure and every CSV of the session. A name seen for the first time takes the next unused colour."),
@@ -5025,6 +5030,8 @@ ui <- fluidPage(
       ), selected = "group"),
       uiOutput("bar_color_ui"),
       colourInput("stat_color", "Statistic label color", value = "#262626"),
+      ),
+      sidebar_section("Bars, points and font",
       sliderInput("bar_width", "Bar width", min = 0.35, max = 0.95, value = 0.68),
       sliderInput("dodge_width", "Dodge width", min = 0.45, max = 1.1, value = 0.78),
       sliderInput("point_size", "Point size", min = 0.8, max = 4, value = 1.8),
@@ -5046,8 +5053,8 @@ ui <- fluidPage(
       sliderInput("subtitle_size", "Subtitle font size", min = 7, max = 16, value = 10),
       sliderInput("stat_size", "Statistic label size", min = 2, max = 7, value = 3),
       sliderInput("x_angle", "X-label angle", min = 0, max = 70, value = 35),
-      tags$hr(),
-      h4("Text placement"),
+      ),
+      sidebar_section("Text and legend placement",
       helpText("0 is left, 0.5 centred, 1 right."),
       sliderInput("title_hjust", "Title", min = 0, max = 1, value = 0, step = 0.05),
       sliderInput("subtitle_hjust", "Subtitle", min = 0, max = 1, value = 0, step = 0.05),
@@ -5059,14 +5066,14 @@ ui <- fluidPage(
       sliderInput("legend_y", "Inside legend y", min = 0, max = 1, value = 0.98),
       sliderInput("legend_just_x", "Inside legend anchor x", min = 0, max = 1, value = 1),
       sliderInput("legend_just_y", "Inside legend anchor y", min = 0, max = 1, value = 1),
-      tags$hr(),
-      h4("Animation"),
+      ),
+      sidebar_section("Animation and PowerPoint",
       sliderInput("animation_fps", "GIF frames per second", min = 1, max = 20, value = 6),
       sliderInput("animation_duration", "GIF duration (seconds)", min = 1, max = 12, value = 4),
       numericInput("animation_dpi", "GIF resolution (DPI)", value = 150, min = 72, max = 300),
       checkboxInput("ppt_editable", "PowerPoint figure is editable vector art", value = TRUE),
-      tags$hr(),
-      h4("Reproducibility"),
+      ),
+      sidebar_section("Paper style, presets and scripts",
       div(
         class = "paper-style-box",
         tags$strong("Paper style"),
@@ -5086,6 +5093,7 @@ ui <- fluidPage(
       downloadButton("download_preset", "Save plot preset"),
       downloadButton("download_manifest", "Analysis manifest"),
       downloadButton("download_r_script", "Export R script")
+      )
     ),
     mainPanel(
       tabsetPanel(
@@ -5094,24 +5102,7 @@ ui <- fluidPage(
           br(),
           uiOutput("data_status"),
           div(
-            class = "figure-guide",
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Publication"),
-              span(class = "guide-text", "Set exact inches, DPI, axis limits, tick spacing, fonts, and legend position before export.")
-            ),
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Editable"),
-              span(class = "guide-text", "Use SVG/PDF for vector editing or PowerPoint with editable vector art when rvg is installed.")
-            ),
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Reusable"),
-              span(class = "guide-text", "Size presets keep figure geometry consistent across CFU projects, talks, and manuscript panels.")
-            )
-          ),
-          div(
+            id = "figure_area",
             class = "canvas-bar",
             radioButtons("canvas_mode", "Canvas", inline = TRUE, selected = "off", choices = c(
               "Off" = "off",
@@ -5119,7 +5110,10 @@ ui <- fluidPage(
               "Move stat labels" = "stats"
             )),
             span(class = "canvas-hint", textOutput("canvas_hint", inline = TRUE)),
-            actionButton("canvas_reset", "Reset placement", class = "canvas-reset")
+            # Client-side only: how large the preview is shown changes no export.
+            tags$button(id = "preview_scale", type = "button", class = "btn btn-default btn-sm",
+                        `aria-pressed` = "false", "Show at actual size"),
+            actionButton("canvas_reset", "Reset placement", class = "canvas-reset btn-sm")
           ),
           div(
             class = "preview-frame",
@@ -5164,7 +5158,26 @@ ui <- fluidPage(
           ),
           br(),
           actionButton("copy_plot", "Copy current plot"),
-          span(id = "copy_plot_status", class = "copy-status")
+          span(id = "copy_plot_status", class = "copy-status"),
+          br(), br(),
+          div(
+            class = "figure-guide",
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Publication"),
+              span(class = "guide-text", "Set exact inches, DPI, axis limits, tick spacing, fonts, and legend position before export.")
+            ),
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Editable"),
+              span(class = "guide-text", "Use SVG/PDF for vector editing or PowerPoint with editable vector art when rvg is installed.")
+            ),
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Reusable"),
+              span(class = "guide-text", "Size presets keep figure geometry consistent across CFU projects, talks, and manuscript panels.")
+            )
+          )
         ),
         tabPanel("Cleaned data", br(), DTOutput("cleaned_table"), downloadButton("download_cleaned", "Download cleaned CSV")),
         tabPanel("Summary", br(), DTOutput("summary_table"), downloadButton("download_summary", "Download summary CSV")),
@@ -5191,6 +5204,45 @@ ui <- fluidPage(
           DTOutput("anova_table"), downloadButton("download_anova", "Download ANOVA CSV")
         )
       )
+    )
+  ),
+  div(
+    class = "bench-strip",
+    div(
+      class = "bench-card",
+      div(class = "bench-art", div(class = "pipette")),
+      span(class = "bench-title", "Import replicate rows"),
+      p(class = "bench-text", "Map your sample, treatment, time, replicate, and CFU columns without reshaping the file first.")
+    ),
+    div(
+      class = "bench-card",
+      div(
+        class = "bench-art",
+        div(
+          class = "mini-plate",
+          span(style = "--x: 18%; --y: 22%; --c: #6aa6a1;"),
+          span(style = "--x: 58%; --y: 18%; --c: #d66b63;"),
+          span(style = "--x: 42%; --y: 50%; --c: #31535a;"),
+          span(style = "--x: 67%; --y: 62%; --c: #4c78a8;")
+        )
+      ),
+      span(class = "bench-title", "Check the experiment"),
+      p(class = "bench-text", "QC cards flag replicate structure before you trust error bars, comparisons, or exported tables.")
+    ),
+    div(
+      class = "bench-card",
+      div(
+        class = "bench-art",
+        div(
+          class = "mini-bars",
+          span(style = "--h: 22px; --c: #7aa6c2;"),
+          span(style = "--h: 42px; --c: #4c78a8;"),
+          span(style = "--h: 31px; --c: #d66b63;"),
+          span(style = "--h: 54px; --c: #6aa6a1;")
+        )
+      ),
+      span(class = "bench-title", "Export editable figures"),
+      p(class = "bench-text", "Download SVG, PDF, high-DPI PNG, or PowerPoint with editable vector art when rvg is installed.")
     )
   )
 )
@@ -6941,6 +6993,13 @@ server <- function(input, output, session) {
                error = function(e) NULL)
     }
     invisible(res)
+  }
+
+  # A closed sidebar section hides its outputs, and Shiny does not run a hidden
+  # output: without this the menus a figure is waiting for would never arrive.
+  for (id in c("layout_ui", "sheet_ui", "import_banner", "mapping_ui", "filter_ui", "control_ui", "axis_limit_ui",
+               "sample_colour_ui", "time_colour_ui", "bar_color_ui", "figure_size_readout", "paper_style_status")) {
+    outputOptions(output, id, suspendWhenHidden = FALSE)
   }
 
   output$cleaned_table <- renderDT({

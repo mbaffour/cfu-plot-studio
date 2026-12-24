@@ -39,12 +39,14 @@ if (dir.exists(lib_dir)) .libPaths(c(lib_dir, .libPaths()))
 
 REQUIRED <- c(
   "shiny", "ggplot2", "dplyr", "readr", "tibble", "tidyr", "scales",
-  "emmeans", "broom", "DT", "colourpicker", "jsonlite", "zip"
+  "emmeans", "broom", "DT", "colourpicker", "jsonlite", "zip", "svglite"
 )
 # Features that degrade gracefully: the app hides them, falls back, or says in
 # one sentence what is missing.
 OPTIONAL <- c(
   readxl    = "reading Excel workbooks (.xlsx, .xls)",
+  car       = "Type II sums of squares (the ANOVA table falls back to Type I, and says so)",
+  systemfonts = "named fonts such as Arial or Times New Roman (every font is drawn as the default sans)",
   officer   = "PowerPoint export",
   rvg       = "editable vector art in PowerPoint",
   gganimate = "animated GIF export",

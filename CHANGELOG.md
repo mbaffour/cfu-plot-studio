@@ -6,6 +6,83 @@ Entries marked **STATISTICS CHANGE** alter numbers this app has previously produ
 Figures and p-values from a version before such a change are not comparable with figures
 and p-values from a version after it.
 
+## 0.4.2 — unreleased
+
+Fixes from the December 2026 review; `LOOP-2026-12.md` lists every finding. The default
+figures of a file with one row per replicate are still byte-identical to 0.3.0.
+
+### Numbers that change
+
+- **STATISTICS CHANGE. Numbers change: bars, error bars and the Summary table** of a file with
+  several plates per biological replicate. The tests have used one value per biological
+  replicate since 0.2.0, but the figure and `summary.csv` still summarised plates, under a
+  caption quoting n in biological replicates. They now use the same values as the tests.
+  Example: three cultures with log10 means 7.00, 7.20 and 6.85, four plates each: SD 0.157 is now
+  0.176, SEM 0.045 is now 0.101, and the 95% CI half-width 0.100 is now 0.436. With 6, 1 and 1
+  plates per culture the bar moves too: means of 8, 6 and 6 were drawn at 7.50 and are now drawn at
+  6.67, the value the test uses. In `summary.csv` `n` is the number of cultures, the
+  `arithmetic_*` columns are taken over cultures, and `n_technical_measurements` is added. Points on the
+  figure are still every plate. Files with one row per replicate do not change.
+- **Numbers change: files whose decimal mark does not match their delimiter.** The decimal mark
+  was assumed from the delimiter and the other mark deleted, so `1.5E+08` in a semicolon file, and
+  `1,5E+08` in a tab file or quoted in a comma file, all loaded as 1.5e9, and `7.91e+07` as 7.91e9, with
+  no warning. They now load as written. The mark is read off the cells of each column; a column
+  that mixes both is refused; the banner, the manifest and the bundle README name the mark.
+- **Numbers change: thousands separators and decimal commas in a count column that also holds text**
+  such as `TNTC`. `1,400,000` beside a `TNTC` was dropped as not a number, and `1.234` meaning 1234 in a
+  decimal-comma file was read as 1.234. Both are now read.
+- No p value, q value or estimate changes for a file that was read correctly.
+
+### Fixed
+
+- **Statistic labels** sit over their own bar in their own facet. In the faceted figure a
+  treatment-versus-control comparison printed every sample's label at one place, a timepoint
+  comparison opened a panel headed NA, `emmeans` stacked all sample pairs on top of each
+  other, and a comparison against numeric doses drew no label at all. A bar missing from a group no
+  longer shifts the survival labels off their neighbours. With *All treatment pairs* the caption says no pair is marked.
+- **The caption, the default subtitle, the ANOVA note and the manifest name the test that
+  ran.** They named the selected one: Tukey on a survival figure where Welch ran, Dunnett
+  where it does not apply, a Welch test with one sample, "BH-adjusted" with no correction.
+  The IQR caption no longer claims a median, the LOD/2 caption no longer says the well sits
+  at the LOD, and a rank test on a survival figure is no longer called paired.
+- **All treatment pairs** no longer replaces the figure with "n < m" when a strain has one treatment.
+- **A `Time (h)` column is labelled in h**, not min. The unit is read from the header until
+  you type one; the banner says which unit is in force.
+- **MG1655+ and MG1655-** (names that differ only in punctuation) have their own colour pickers.
+- **A preset** restores the survival baseline, readout, axis, replicate matching and y limits, and
+  the bundle's `plot_preset.json` carries the sample and timepoint colours.
+- **A JSON file that is not a preset** is refused in a sentence. It ended the session, and as
+  `paper_style.json` it stopped the app at every start.
+- **Filters keep the choice in force** when a unit is typed, the plot mode changes or the LOD rule
+  changes, and the y limits stay while the axis is the same. A new file still starts from everything.
+- **Colours**: the demo data's strains no longer take blue and vermillion from the first uploaded
+  file, and typing a time unit no longer fills the colour registry with half-typed
+  timepoints. The first strains of an upload after the demo therefore start at blue, not
+  bluish green. Colours in a saved preset or paper style still win.
+- **Place legend** puts the legend where the click was in a faceted figure.
+- **An empty selection** says "Choose at least one sample." instead of a blank page.
+- **PowerPoint** places the figure at its export size, centred; it was stretched to the slide.
+- Survival ticks at half-log steps read `0.316x` and `31.6%`, not seven digits.
+
+### Added
+
+- **Intervals for the `emmeans` methods**: `conf.low`, `conf.high`, the fold-change interval, `n_a`,
+  `n_b`, and `interval`, which says whether the interval is simultaneous (Tukey, Dunnett) or per comparison.
+  Also `numerator`, `denominator` and `pair_rank`; a numeric dose is written `50 - 0` in `contrast`.
+- **Dunn's test** as a statistical test, tie-corrected, checked against rstatix 1.1.0. Its omnibus is
+  Kruskal-Wallis. (Deferred in the September audit as CPS-7.)
+- A banner and Figure QA note when positive counts lie below the limit of detection.
+- Alt text on the preview: the title and the legend text.
+
+### Changed
+
+- The preview is shown fitted to the page (**Show at actual size** switches), stays in view while
+  the settings are scrolled, and the sidebar is grouped into sections, the first two open. On a phone a
+  **Jump to figure** link leads the page. The introduction cards moved below the figure.
+- The menus say *Between timepoints* and *One sample, all timepoints*.
+- `svglite` is a required package in `run_app.R`; `car` and `systemfonts` are listed as optional.
+- Pairwise tests are about 2.4 times faster on large tables, with identical results.
+
 ## 0.4.1 — 2026-11-30
 
 Data loading that takes the sheet as it is kept. The app used to load only a long table

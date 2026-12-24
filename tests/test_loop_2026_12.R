@@ -508,5 +508,15 @@ ok("half-log ticks read 0.316x and 31.6%", identical(survival_scale_labeller("fo
 drive(grid3, MAP, list(plot_title = "Phage kill"), ok("the preview's alt text names the figure and its groups",
      grepl("Phage kill", output$cfu_plot$alt) && grepl("A (blue", output$cfu_plot$alt, fixed = TRUE), output$cfu_plot$alt))
 
+# ===========================================================================
+cat("\n-- CFU-R1-10, 17, 18: the page and the launcher --\n")
+# ===========================================================================
+page_env <- new.env(); invisible(source("app.R", local = page_env))
+page <- as.character(htmltools::renderTags(page_env$ui)$html)
+ok("the sidebar is in collapsible sections with the data open", lengths(regmatches(page, gregexpr("<details", page))) >= 10 && grepl("<details class=\"side-section\" open", page))
+ok("no menu names the timepoints of one experiment", !grepl("0 min vs 120 min", page, fixed = TRUE) && grepl("Between timepoints", page, fixed = TRUE))
+launcher <- paste(readLines("run_app.R", warn = FALSE), collapse = "\n")
+ok("svglite, car and systemfonts are listed", grepl('"svglite"', launcher) && grepl("car +=", launcher) && grepl("systemfonts +=", launcher))
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

@@ -31,8 +31,8 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
 - **Numbers change: files whose decimal mark does not match their delimiter.** The decimal mark
   was assumed from the delimiter and the other mark deleted, so `1.5E+08` in a semicolon file, and
   `1,5E+08` in a tab file or quoted in a comma file, all loaded as 1.5e9, and `7.91e+07` as 7.91e9, with
-  no warning. They now load as written. The mark is read off the cells of each column; a column
-  that mixes both is refused; the banner, the manifest and the bundle README name the mark.
+  no warning. They now load as written. The mark is read off the cells of each column; a count,
+  treatment or time column that mixes both is refused; the banner, the manifest and the bundle README name the mark.
 - **Numbers change: thousands separators and decimal commas in a count column that also holds text**
   such as `TNTC`, whether text is the smaller or the larger part of the column. `1,400,000` beside a
   `TNTC` was dropped as not a number and is now 1.4e6; `15.000` meaning 15000 in a decimal-comma file

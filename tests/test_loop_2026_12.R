@@ -609,9 +609,12 @@ two <- droplevels(filter(ow, concentration_label != "c"))
 one_pair <- suppressMessages(run_contrast(two, "concentration_vs_control", "BH", "a", "global", "tukey"))
 ok("one treatment and a control: no family to adjust, so p equals TukeyHSD's",
    near(one_pair$p.value, unname(TukeyHSD(aov(log10_cfu ~ concentration_label, two))$concentration_label[, "p adj"]), 1e-6))
+gone <- run_contrast(ow, "concentration_vs_control", "BH", "zzz", "global", "tukey")
+ok("a control that is not in the data is still said in a sentence", identical(gone$message, "The selected control treatment is not present in the data."), names(gone))
 rel <- NULL
 eval(bquote(drive(text3, MAP, list(stats_method = "emmeans_tukey", comparison = "concentration_vs_control"),
-                  { .(grab); rel <<- list(current_anova()$pairwise_family[1], reproducible_script(), figure_qa()) })))
+                  { .(grab); rel <<- list(current_anova()$pairwise_family[1], reproducible_script(), manifest_payload()$statistics_run) })))
+ok("the manifest names Sidak as the test that ran", identical(rel[[3]]$stats_method, "emmeans_sidak"), unlist(rel[[3]]))
 ok("caption, subtitle and the ANOVA note say Sidak", grepl("Sidak", cap_sub$cap) && grepl("Stars show Sidak-adjusted comparisons: ns, * p<0.05", cap_sub$sub, fixed = TRUE) &&
      grepl("reports Sidak-adjusted contrasts", rel[[1]]) && !any(grepl("Tukey", unlist(cap_sub))), c(unlist(cap_sub), rel[[1]]))
 ok("and so does the figure the exported script draws", {
@@ -691,14 +694,14 @@ drive(tmp_file(c("Sample;Treatment;Time;Replicate;CFU", "A;PBS;0;1;TNTC", "A;PBS
 for (sep in c(";", "\t")) {
   where <- if (sep == ";") "semicolon file:" else "tab file:"
   imp <- sheet(sep, c("1e8", "2e8", "3e8", "4e8"), sample = c("7.002", "WT", "7.011", "7,5"), treat = c("10,000", "1.500", "0,5", "PBS"))
-  ok(paste(where, "sample and treatment names stay as written"), isTRUE(all(imp$data$Sample == c("7.002", "WT", "7.011", "7,5")) &&
-       all(imp$data$Treatment == c("10,000", "1.500", "0,5", "PBS"))), c(imp$message, imp$data$Sample, imp$data$Treatment))
+  ok(paste(where, "sample and treatment names stay as written"), isTRUE(imp$ok) && identical(as.character(imp$data$Sample), c("7.002", "WT", "7.011", "7,5")) &&
+       identical(as.character(imp$data$Treatment), c("10,000", "1.500", "0,5", "PBS")), c(imp$message, imp$data$Sample, imp$data$Treatment))
   imp <- sheet(sep, c("1e8", "2e8", "3e8"), sample = c("7.002", "WT", "7.011"), treat = c("10,000", "1,000", "PBS"))
-  ok(paste(where, "names that look like thousands too, with nothing in the banner"), isTRUE(all(imp$data$Sample == c("7.002", "WT", "7.011"))) &&
-       isTRUE(all(imp$data$Treatment == c("10,000", "1,000", "PBS"))) && !any(grepl("Sample|Treatment", import_sentences(imp$info))), c(imp$data$Sample, imp$data$Treatment, import_sentences(imp$info)))
+  ok(paste(where, "names that look like thousands too, with nothing in the banner"), isTRUE(imp$ok) && identical(as.character(imp$data$Sample), c("7.002", "WT", "7.011")) &&
+       identical(as.character(imp$data$Treatment), c("10,000", "1,000", "PBS")) && !any(grepl("Sample|Treatment", import_sentences(imp$info))), c(imp$data$Sample, imp$data$Treatment, import_sentences(imp$info)))
 }
 notes <- import_cfu_file(tmp_file(c("Sample;Treatment;Time;Replicate;CFU;Notes", "A;c;0;1;1,5E+08;1.5", "A;c;0;2;2,5E+08;2,5")), "n.csv")
-ok("a column the figure does not use cannot refuse the file", isTRUE(notes$ok) && near(counts(notes), c(1.5e8, 2.5e8)) && isTRUE(all(notes$data$Notes == c("1.5", "2,5"))), notes$message)
+ok("a column the figure does not use cannot refuse the file", isTRUE(notes$ok) && near(counts(notes), c(1.5e8, 2.5e8)) && identical(as.character(notes$data$Notes), c("1.5", "2,5")), notes$message)
 dose <- import_cfu_file(tmp_file(c("Sample;Dose;CFU", "A;0.5;1e8", "A;0,5;2e8")), "n.csv")
 ok("a dose column with both marks still is: 0.5 and 0,5 would be two doses", !dose$ok && grepl("'Dose' mixes", dose$message), dose$message)
 

@@ -510,8 +510,8 @@ DUNN_NEEDS_THREE <- paste(
 effective_statistics <- function(stats, stats_method = "welch") {
   # `note` is what the caption adds when Dunn's test had panels it cannot test.
   untested <- if (is.data.frame(stats) && "message" %in% names(stats)) sum(stats$message %in% DUNN_NEEDS_THREE) else 0
-  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none",
-               note = if (untested > 0) "Dunn's test needs three or more groups in a panel")
+  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none")
+  if (untested > 0) none$note <- "Dunn's test needs three or more groups in a panel"
   if (!is.data.frame(stats) || nrow(stats) == 0 || !"p.value" %in% names(stats)) return(none)
   if (!any(is.finite(stats$p.value))) return(none)
   test <- as.character(stats[["test"]][1] %||% "")
@@ -523,8 +523,9 @@ effective_statistics <- function(stats, stats_method = "welch") {
     else if (grepl("^Student", test)) "student"
     else if (grepl("^Paired", test)) "paired"
     else "welch"
-  list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"),
-       note = if (untested > 0) "panels with two groups are not tested")
+  ran <- list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
+  if (untested > 0) ran$note <- "panels with two groups are not tested"
+  ran
 }
 
 DEFAULT_SUBTITLE <- "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"
@@ -2712,6 +2713,8 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   # control, emmeans applies Sidak's correction instead and says so on the R
   # console only. `emm_ran` is the adjustment in its own summary; it names none
   # when a panel has a single contrast, where there is no family to adjust for.
+  # A model or control that failed left its message in `result` instead.
+  if (is.null(con)) return(result)
   result <- suppressMessages(summary(result))
   mesg <- grep("P value adjustment", attr(result, "mesg"), value = TRUE)
   emm_ran <- if (length(mesg) > 0) sub("^.*adjustment: ([A-Za-z]+) method.*$", "\\1", mesg[1]) else emm_adjust

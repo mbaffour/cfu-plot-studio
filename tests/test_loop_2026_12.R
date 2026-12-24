@@ -562,5 +562,37 @@ drive(text3, MAP, list(), {
   ok("nor does a preset loaded for the previous file tick it for the next", !matched(output$filter_ui$html))
 })
 
+# ===========================================================================
+cat("\n-- CFU-V1-03: a unit the app read itself is not saved as a style --\n")
+# ===========================================================================
+style_file <- tempfile(fileext = ".json")
+style_unit <- function() jsonlite::read_json(style_file)$settings$time_unit
+Sys.setenv(CFU_PAPER_STYLE = style_file)
+drive(timed("Time (h)"), modifyList(MAP, list(col_time = "Time (h)")), list(), {
+  # The page answers updateTextInput() by sending the box back; testServer has no page.
+  session$setInputs(time_unit = "h")
+  session$setInputs(paper_style_save = 1)
+  ok("h read from 'Time (h)' is not in the paper style", file.exists(style_file) && is.null(style_unit()), style_unit())
+  ok("nor in a preset", is.null(jsonlite::read_json(output$download_preset)$settings$time_unit))
+  ex <- tempfile(); dir.create(ex); utils::unzip(output$download_all, exdir = ex)
+  ok("nor in the bundle's preset", is.null(jsonlite::read_json(file.path(ex, "plot_preset.json"))$settings$time_unit))
+  ok("the manifest still records it", identical(jsonlite::read_json(file.path(ex, "analysis_manifest.json"))$settings$time_unit, "h"))
+})
+# The next session, with that style in force and a file in minutes, then one with no unit.
+for (k in list(c("Time (min)", "0 min", "24 min"), c("Time", "0 min", "24 min"), c("Time (h)", "0 h", "24 h"))) {
+  drive(timed(k[1]), modifyList(MAP, list(col_time = k[1])), list(), {
+    session$flushReact()
+    u <- last_applied_settings()$time_unit
+    if (!is.null(u)) session$setInputs(time_unit = u)      # what the page would send back
+    ok(paste0("the next file, headed '", k[1], "', is labelled ", k[3]), identical(levels(cfu_data()$time_min), k[-1]), levels(cfu_data()$time_min))
+  })
+}
+unlink(style_file)
+drive(timed("Time"), modifyList(MAP, list(col_time = "Time")), list(), {
+  session$setInputs(time_unit = "days", paper_style_save = 1)
+  ok("a unit the user typed is still saved", identical(style_unit(), "days"), style_unit())
+})
+Sys.setenv(CFU_PAPER_STYLE = file.path(tempdir(), "no_paper_style.json"))
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

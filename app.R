@@ -5735,6 +5735,16 @@ server <- function(input, output, session) {
     invisible(applied)
   }
 
+  # The settings as a preset or a paper style saves them. A time unit the app
+  # read from this file's header is left out: it describes the file, and the next
+  # file has a header of its own. A unit the user typed is saved.
+  saved_settings_payload <- function() {
+    reg <- colour_registry()
+    payload <- plot_settings_payload(input, reg$samples, reg$times)
+    if (time_unit_is_auto()) payload$settings$time_unit <- NULL
+    payload
+  }
+
   # What the last preset or paper style actually set, for the record and tests.
   last_applied_settings <- reactiveVal(NULL)
 
@@ -5812,8 +5822,7 @@ server <- function(input, output, session) {
       return()
     }
     path <- paper_style_path()
-    reg <- colour_registry()
-    payload <- plot_settings_payload(input, reg$samples, reg$times)
+    payload <- saved_settings_payload()
     payload <- c(payload[1], list(kind = "paper_style"), payload[-1])
     written <- tryCatch({
       dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
@@ -6237,6 +6246,9 @@ server <- function(input, output, session) {
     m <- tryCatch(column_mapping(), error = function(e) NULL)
     if (is.null(m)) NULL else time_header_unit(m$time) %||% "min"
   })
+  time_unit_is_auto <- reactive(
+    !is.null(unit_state$pending) || identical(input$time_unit %||% "min", unit_state$auto)
+  )
   time_unit_used <- reactive({
     typed <- input$time_unit %||% "min"
     if (!is.null(unit_state$pending)) unit_state$pending
@@ -7484,9 +7496,7 @@ server <- function(input, output, session) {
     filename = function() "cfu_plot_preset.json",
     content = function(file) {
       validate(need(requireNamespace("jsonlite", quietly = TRUE), "Package jsonlite is required for plot preset export."))
-      reg <- colour_registry()
-      writeLines(jsonlite::toJSON(plot_settings_payload(input, reg$samples, reg$times),
-                                  pretty = TRUE, auto_unbox = TRUE, null = "null"), file)
+      writeLines(jsonlite::toJSON(saved_settings_payload(), pretty = TRUE, auto_unbox = TRUE, null = "null"), file)
     }
   )
 
@@ -7651,8 +7661,7 @@ server <- function(input, output, session) {
         add("recreate_figure.R", "Standalone script that rebuilds this figure from embedded data.",
             function(f) writeLines(reproducible_script(), f))
         add("plot_preset.json", "Every plot setting, reloadable from the sidebar.",
-            function(f) writeLines(jsonlite::toJSON(plot_settings_payload(input, colour_registry()$samples,
-                                                                          colour_registry()$times), pretty = TRUE,
+            function(f) writeLines(jsonlite::toJSON(saved_settings_payload(), pretty = TRUE,
                                                     auto_unbox = TRUE, null = "null"), f))
         add("analysis_manifest.json", "What was loaded, what was filtered, and how the figure was made.",
             function(f) writeLines(jsonlite::toJSON(manifest_payload(), pretty = TRUE,

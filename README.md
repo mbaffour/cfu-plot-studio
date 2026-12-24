@@ -131,13 +131,15 @@ four times each entered a t-test as `n = 12`. See `AUDIT-2026-09.md`.
 Decimal-comma files (`1,5E+08`) and tab-separated files are read too. The **CSV dialect**
 control sniffs the delimiter by default. The decimal mark is read off the cells, column by
 column, whatever the delimiter: `1.5E+08` in a semicolon file and `1,5E+08` in a tab file are
-both 1.5e8, thousands separators (`1,234,567` or `1.234.567`) still work, and a column that
-uses both marks as the decimal is refused. The banner says when a decimal comma was read, and
-points out a column whose cells can be read two ways (`1.234`).
+both 1.5e8, thousands separators (`1,234,567` or `1.234.567`) still work, and a count, treatment or time
+column that uses both marks as the decimal is refused. This holds however many cells of the count
+column read `TNTC`. The banner says when a decimal comma was read, and points out a column whose
+cells can be read two ways (`1.234`). A column of sample or treatment names with any text in it
+stays as written, also where a name looks like a number (`7.002`).
 
 The time unit is read from the time column's header (`Time (h)`, `Minutes`, `Time_days`). A
 header with no unit is labelled in min and the banner says so; a unit you type under **Time unit
-suffix** always wins.
+suffix** always wins. A preset or a paper style keeps a unit you typed, not one read from a header.
 
 ## Running The App
 
@@ -533,8 +535,9 @@ drawn as a point but is in no bar, error bar or test, and the caption counts tho
 
 **The caption names the test that ran**, not the one selected. A survival figure with an
 `emmeans` method selected runs Welch t-tests, Dunnett chosen for anything but a comparison
-with the control falls back to unadjusted contrasts with the app's correction, and one
-sample leaves nothing to compare; the caption, the default subtitle and the manifest say so.
+with the control falls back to unadjusted contrasts with the app's correction, Tukey HSD
+chosen for *Each treatment vs control* runs with Sidak's correction (Tukey covers all pairs, so
+`emmeans` replaces it), and one sample leaves nothing to compare; the caption, the default subtitle and the manifest say so.
 
 **Where the labels sit.** A treatment-versus-control label sits over its own bar. A
 timepoint label in the faceted figure sits over the later timepoint's bar. With *All
@@ -579,8 +582,11 @@ leaving the layout to imply it:
   chosen correction.
 - **Dunn's test** — the rank-based post-hoc of a Kruskal-Wallis test: ranks are pooled over
   every group of a panel, the variance is corrected for ties, and the chosen correction is
-  applied to the two-sided p. With three or more groups it can reach 0.05 at n = 3, where
-  pairwise Wilcoxon tests cannot. The ranks are pooled within a panel, while the omnibus
+  applied to the two-sided p. It needs three or more groups in a panel, where it can reach
+  0.05 at n = 3 and pairwise Wilcoxon tests cannot. A panel with two groups is left untested,
+  and the figure and the row say so: there the normal approximation would call 3 versus 3
+  significant (p = 0.0495) when the exact rank p is 0.1. Use Wilcoxon for two groups. With fewer
+  than five replicates per group the p is a rough approximation. The ranks are pooled within a panel, while the omnibus
   ranks the whole figure. No interval is defined, so none is reported.
 
 ### Assumption diagnostics
@@ -671,7 +677,7 @@ The **scope** of that correction — across every comparison in the figure, or w
 panel or group — is honoured by all of the t-test, rank-test and `emmeans` paths, and the
 scope actually used is recorded in the `adjustment_scope` column of `statistics.csv`.
 (Before 0.2.0 the `emmeans` path silently corrected globally whatever the control said.)
-Tukey and Dunnett are the exception, and say so: they control the family-wise error
+Tukey, Dunnett and Sidak are the exception, and say so: they control the family-wise error
 themselves, so the app's correction is disabled rather than applied on top.
 
 Statistic labels can be shown as significance stars or exact adjusted values.

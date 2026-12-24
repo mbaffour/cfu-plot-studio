@@ -34,8 +34,11 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   no warning. They now load as written. The mark is read off the cells of each column; a column
   that mixes both is refused; the banner, the manifest and the bundle README name the mark.
 - **Numbers change: thousands separators and decimal commas in a count column that also holds text**
-  such as `TNTC`. `1,400,000` beside a `TNTC` was dropped as not a number, and `1.234` meaning 1234 in a
-  decimal-comma file was read as 1.234. Both are now read.
+  such as `TNTC`, whether text is the smaller or the larger part of the column. `1,400,000` beside a
+  `TNTC` was dropped as not a number and is now 1.4e6; `15.000` meaning 15000 in a decimal-comma file
+  was read as 15 and is now 15000, with a note in the banner. A column whose header does not name
+  counts is read the same way once it is chosen as the CFU column. In a wide table a sample column
+  that is mostly text is still not recognised as a sample.
 - No p value, q value or estimate changes for a file that was read correctly.
 
 ### Fixed
@@ -53,7 +56,12 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   called a Welch test.
 - **All treatment pairs** no longer replaces the figure with "n < m" when a strain has one treatment.
 - **A `Time (h)` column is labelled in h**, not min. The unit is read from the header until
-  you type one; the banner says which unit is in force.
+  you type one; the banner says which unit is in force. A preset or paper style saves a unit only if
+  you typed it, so the unit of one file does not label the next.
+- **Tukey HSD with *Each treatment vs control*** is reported as what `emmeans` runs there: Sidak's
+  correction. The caption, subtitle and `test` column said Tukey HSD. The p values are the same as
+  before (example: Sidak 0.0615; Tukey HSD over all pairs would be 0.0730). Choose Dunnett for
+  comparisons with a control, or *All treatment pairs* for Tukey HSD.
 - **MG1655+ and MG1655-** (names that differ only in punctuation) have their own colour pickers.
 - **A preset** restores the survival baseline, readout, axis, replicate matching and y limits, and
   the bundle's `plot_preset.json` carries the sample and timepoint colours.
@@ -76,7 +84,9 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   `n_b`, and `interval`, which says whether the interval is simultaneous (Tukey, Dunnett) or per comparison.
   Also `numerator`, `denominator` and `pair_rank`; a numeric dose is written `50 - 0` in `contrast`.
 - **Dunn's test** as a statistical test, tie-corrected, checked against rstatix 1.1.0. Its omnibus is
-  Kruskal-Wallis. (Deferred in the September audit as CPS-7.)
+  Kruskal-Wallis. (Deferred in the September audit as CPS-7.) It needs three or more groups in a
+  panel. A panel with two is left untested with a sentence, because the normal approximation gives
+  p = 0.0495 for 3 versus 3 where the exact p is 0.1. The caption and each row name the approximation.
 - A banner and Figure QA note when positive counts lie below the limit of detection.
 - Alt text on the preview: the title and the legend text.
 

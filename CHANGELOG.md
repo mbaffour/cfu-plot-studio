@@ -105,7 +105,9 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   **Jump to figure** link leads the page. The introduction cards moved below the figure.
 - The menus say *Between timepoints* and *One sample, all timepoints*.
 - `svglite` is a required package in `run_app.R`; `car` and `systemfonts` are listed as optional.
-- Pairwise tests are about 2.4 times faster on large tables, with identical results.
+- Pairwise tests take about half the time on large tables, with identical results.
+- Reading a text file takes longer than in 0.4.1, because the decimal mark is worked out from every cell:
+  about 0.45 s for 20,000 rows, where 0.4.1 took 0.13 s.
 
 ## 0.4.1 — 2026-11-30
 

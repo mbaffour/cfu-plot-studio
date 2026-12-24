@@ -734,6 +734,11 @@ mapped_roles <- function(raw, mapping) {
          paste0("'", wanted[absent], "'", collapse = ", "), "). Columns found: ",
          paste0("'", names(raw), "'", collapse = ", "), ".", call. = FALSE)
   }
+  # 0.5 and 0,5 in one column: two readings of a count, two names for one dose.
+  for (col in stats::na.omit(c(mapping$cfu, optional[names(optional) != "replicate"]))) {
+    refusal <- if (identical(col, mapping$cfu) || column_is_numeric_like(raw[[col]])) attr(raw[[col]], "mixed_marks")
+    validate(need(is.null(refusal), refusal))
+  }
   pick <- function(col) as.character(raw[[col]])
   sample <- pick(mapping$sample)
   concentration <- if (role_is_none(mapping$concentration)) rep("", n) else pick(mapping$concentration)
@@ -746,7 +751,7 @@ mapped_roles <- function(raw, mapping) {
   list(
     sample = sample, concentration = concentration, time = time, replicate = replicate,
     cfu_raw = raw[[mapping$cfu]],
-    cfu = suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+    cfu = count_values(raw[[mapping$cfu]])
   )
 }
 
@@ -957,8 +962,8 @@ raw_qc_summary <- function(raw, mapping) {
               if (no_time) "Unique timepoints (no time column)" else "Unique timepoints"),
     value = c(
       nrow(raw),
-      sum(is.na(suppressWarnings(as.numeric(raw[[mapping$cfu]])))),
-      sum(suppressWarnings(as.numeric(raw[[mapping$cfu]])) <= 0, na.rm = TRUE),
+      sum(is.na(count_values(raw[[mapping$cfu]]))),
+      sum(count_values(raw[[mapping$cfu]]) <= 0, na.rm = TRUE),
       n_distinct(raw[[mapping$sample]]),
       if (no_conc) 0L else n_distinct(raw[[mapping$concentration]]),
       if (no_time) 0L else n_distinct(raw[[mapping$time]])
@@ -1091,61 +1096,95 @@ canonical_number_text <- function(x, mark) {
 
 # One decimal mark per column of a table read as text. A column nothing settles
 # follows the rest of the file, and failing that the dialect's own default
-# (comma for a semicolon file, point otherwise). A column that uses both marks
-# as the decimal is refused: no reading of it is right for every cell.
+# (comma for a semicolon file, point otherwise). For a column that uses both marks
+# as the decimal no reading is right for every cell: `mixed` holds the sentence
+# that refuses it, for whoever wants to use it as numbers.
 # `notes` are the sentences the import banner shows; a file of plain numbers or
-# decimal points gets none.
+# decimal points gets none. They leave out a column of names that merely look
+# like numbers, which stays as written. `col_notes` holds what would be said of a
+# mostly-text column, for the day the user picks it as the counts.
 plan_decimal_marks <- function(text, default = ".", dialect = "comma") {
   ev <- lapply(text, decimal_mark_evidence)
-  filled <- vapply(text, function(x) sum(!is.na(x) & nzchar(trimws(x))), numeric(1))
-  numeric_like <- vapply(ev, function(e) sum(!is.na(e)), numeric(1)) >= 0.5 * filled & filled > 0
   nm <- names(text)
+  role <- vapply(nm, header_role, character(1), USE.NAMES = FALSE)
+  filled <- vapply(text, function(x) sum(!is.na(x) & nzchar(trimws(x))), numeric(1))
+  n_num <- vapply(ev, function(e) sum(!is.na(e)), numeric(1))
+  # A column of counts is one whose header says so, however many of its cells
+  # read TNTC, or one that is at least half numbers.
+  numeric_like <- n_num > 0 & (n_num >= 0.5 * filled | role == "cfu")
+  names_col <- role %in% c("sample", "treatment", "time", "replicate", "aux") & n_num < filled
   marks <- rep(NA_character_, length(text))
+  mixed <- vector("list", length(text))
   example <- function(j, what) trimws(text[[j]][which(ev[[j]] == what)[1]])
-  for (j in which(numeric_like)) {
+  for (j in which(n_num > 0)) {
     seen <- intersect(c(".", ","), ev[[j]])
-    if (length(seen) == 2) {
-      stop(structure(class = c("cfu_mixed_decimals", "error", "condition"), list(call = NULL, message = paste0(
-        "The column '", nm[j], "' mixes decimal points and decimal commas (for example '", example(j, "."),
-        "' and '", example(j, ","), "'), so its numbers cannot be read safely. Write them all one way and ",
-        "upload the file again."))))
-    }
     if (length(seen) == 1) marks[j] <- seen
+    if (length(seen) == 2) mixed[[j]] <- paste0(
+      "The column '", nm[j], "' mixes decimal points and decimal commas (for example '", example(j, "."),
+      "' and '", example(j, ","), "'), so its numbers cannot be read safely. Write them all one way and ",
+      "upload the file again.")
   }
-  settled <- unique(marks[!is.na(marks)])
+  is_mixed <- lengths(mixed) > 0
+  settled <- unique(marks[numeric_like & !is.na(marks)])
   rest <- if (length(settled) == 1) settled else default
-  open <- numeric_like & is.na(marks)
-  marks[open] <- rest
-  marks[!numeric_like] <- rest
+  open <- is.na(marks) & !is_mixed
+  marks[is.na(marks)] <- rest
 
-  notes <- character(0)
-  pointed <- which(numeric_like & marks == "." & vapply(ev, function(e) any(e %in% c(".", "?.")), logical(1)))
-  comma <- which(numeric_like & marks == "," & vapply(ev, function(e) any(e %in% c(",", "?,")), logical(1)))
-  # Quote the count column when it is one of them: that is the number that matters.
-  one <- function(cols, mark) {
-    j <- c(cols[vapply(nm[cols], function(n) identical(header_role(n), "cfu"), logical(1))], cols)[1]
-    cell <- trimws(text[[j]][which(ev[[j]] %in% c(mark, paste0("?", mark)))[1]])
-    paste0("'", cell, "' in '", nm[j], "' is ", format(as.numeric(canonical_number_text(cell, mark)), digits = 7))
-  }
-  if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma, ","), ")."))
-  if (length(pointed) > 0 && (identical(default, ",") || length(comma) > 0)) {
-    notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed, "."), ")",
-                             if (identical(dialect, "semicolon")) ", although the file is semicolon-separated" else "", "."))
-  }
-  # 1.234 with nothing else in its column to settle it.
-  unsure <- which(open & vapply(ev, function(e) any(e %in% c("?.", "?,")), logical(1)))
-  for (j in unsure) {
-    grouped <- setdiff(c(".", ","), marks[j])
-    if (!any(ev[[j]] == paste0("?", grouped), na.rm = TRUE)) {
-      # 7.123 in a comma-separated file is an ordinary decimal: nothing to say.
-      if (identical(marks[j], default) && identical(default, ".")) next
+  has <- function(what) vapply(ev, function(e) any(e %in% what), logical(1))
+  describe <- function(cols) {
+    here <- seq_along(ev) %in% cols & !is_mixed
+    notes <- character(0)
+    pointed <- which(here & marks == "." & has(c(".", "?.")))
+    comma <- which(here & marks == "," & has(c(",", "?,")))
+    # Quote the count column when it is one of them: that is the number that matters.
+    one <- function(cols, mark) {
+      j <- c(cols[role[cols] == "cfu"], cols)[1]
+      cell <- trimws(text[[j]][which(ev[[j]] %in% c(mark, paste0("?", mark)))[1]])
+      paste0("'", cell, "' in '", nm[j], "' is ", format(as.numeric(canonical_number_text(cell, mark)), digits = 7))
     }
-    cell <- trimws(text[[j]][which(ev[[j]] %in% c("?.", "?,"))[1]])
-    notes <- c(notes, paste0(
-      "Check the column '", nm[j], "': '", cell, "' can be read two ways and was read as ",
-      format(as.numeric(canonical_number_text(cell, marks[j])), big.mark = "", scientific = FALSE, digits = 15), "."))
+    if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma, ","), ")."))
+    if (length(pointed) > 0 && (identical(default, ",") || length(comma) > 0)) {
+      notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed, "."), ")",
+                               if (identical(dialect, "semicolon")) ", although the file is semicolon-separated" else "", "."))
+    }
+    # 1.234 with nothing else in its column to settle it.
+    for (j in which(here & open & has(c("?.", "?,")))) {
+      grouped <- setdiff(c(".", ","), marks[j])
+      if (!any(ev[[j]] == paste0("?", grouped), na.rm = TRUE)) {
+        # 7.123 in a comma-separated file is an ordinary decimal: nothing to say.
+        if (identical(marks[j], default) && identical(default, ".")) next
+      }
+      cell <- trimws(text[[j]][which(ev[[j]] %in% c("?.", "?,"))[1]])
+      notes <- c(notes, paste0(
+        "Check the column '", nm[j], "': '", cell, "' can be read two ways and was read as ",
+        format(as.numeric(canonical_number_text(cell, marks[j])), big.mark = "", scientific = FALSE, digits = 15), "."))
+    }
+    notes
   }
-  list(marks = marks, numeric_like = numeric_like, base = rest, notes = notes)
+  shown <- which(numeric_like & !names_col)
+  col_notes <- lapply(seq_along(ev), function(j) if (n_num[j] > 0 && !(j %in% shown)) describe(j) else character(0))
+  used <- unique(marks[setdiff(shown, which(is_mixed))])
+  list(marks = marks, numeric_like = numeric_like, has_number = n_num > 0, mixed = mixed, is_count = role == "cfu", base = rest,
+       used = if (length(used) > 0) used else rest, notes = describe(shown), col_notes = col_notes)
+}
+
+# The numbers among the cells of a text column, written as R writes them.
+point_decimals <- function(x, mark) {
+  is_num <- !is.na(decimal_mark_evidence(x))
+  x[is_num] <- canonical_number_text(x[is_num], mark)
+  x
+}
+
+# The numbers in a column of counts. as.numeric() knows only the decimal point: it
+# would lose 1,5E+08 beside a "TNTC" and read 1.234 meaning 1234 as 1.234. A column
+# whose header says it holds counts is rewritten when it is read. Any other text
+# column stays as written, because it may hold names, and carries the decimal mark
+# it was found to use. Every place that wants counts comes through here.
+count_values <- function(x) {
+  if (is.numeric(x)) return(as.numeric(x))
+  mark <- attr(x, "decimal_mark")
+  x <- as.character(x)
+  suppressWarnings(as.numeric(if (is.null(mark)) x else point_decimals(x, mark)))
 }
 
 read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "unique") {
@@ -1163,23 +1202,22 @@ read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "uni
   plan <- plan_decimal_marks(text, dialect_mark, fmt)
   raw <- read(plan$base)
   if (identical(dim(raw), dim(text))) {
-    for (j in seq_along(raw)) {
-      if (!plan$numeric_like[j]) next
-      if (!identical(plan$marks[j], plan$base)) {
+    for (j in which(plan$has_number)) {
+      if (length(plan$mixed[[j]]) > 0) {
+        raw[[j]] <- structure(text[[j]], mixed_marks = plan$mixed[[j]])
+        next
+      }
+      if (plan$numeric_like[j] && !identical(plan$marks[j], plan$base)) {
         raw[[j]] <- readr::parse_guess(text[[j]], locale = mark_locale(plan$marks[j]))
       }
-      # A column of counts with "TNTC" in it stays text, and is turned into
-      # numbers later by as.numeric(), which knows only the decimal point. Write
-      # its numbers that way here, or 1,5E+08 is lost and 1.234 meaning 1234 is
-      # read as 1.234.
-      if (is.character(raw[[j]])) {
-        is_num <- !is.na(decimal_mark_evidence(raw[[j]])) & !is.na(raw[[j]])
-        raw[[j]][is_num] <- canonical_number_text(raw[[j]][is_num], plan$marks[j])
-      }
+      if (!is.character(raw[[j]])) next
+      if (plan$is_count[j]) raw[[j]] <- point_decimals(raw[[j]], plan$marks[j])
+      else attr(raw[[j]], "decimal_mark") <- plan$marks[j]      # for count_values()
     }
   }
   attr(raw, "csv_format") <- fmt
-  attr(raw, "decimal_mark") <- unique(c(plan$marks[plan$numeric_like], if (!any(plan$numeric_like)) plan$base))
+  attr(raw, "decimal_mark") <- plan$used
+  attr(raw, "column_notes") <- plan$col_notes
   attr(raw, "number_notes") <- plan$notes
   raw
 }
@@ -1418,14 +1456,14 @@ read_cfu_file <- function(path, name = basename(path), csv_format = "auto", shee
     info$csv_format <- fmt
     info$skipped_lines <- count_title_lines(path, fmt)
     dat <- tryCatch(suppressWarnings(read_cfu_csv(path, fmt, skip = info$skipped_lines, name_repair = "minimal")),
-                    error = function(e) if (inherits(e, "cfu_mixed_decimals")) e else NULL)
-    if (inherits(dat, "cfu_mixed_decimals")) return(import_failure(conditionMessage(dat), info))
+                    error = function(e) NULL)
     if (is.null(dat)) {
       return(import_failure(paste0("'", name, "' could not be read as a delimited text table. ",
                                    "Check the CSV dialect, or save the sheet again as CSV."), info))
     }
     info$decimal_mark <- attr(dat, "decimal_mark")
     info$number_notes <- attr(dat, "number_notes")
+    info$column_notes <- attr(dat, "column_notes")
   }
 
   nm <- names(dat)
@@ -1444,10 +1482,10 @@ read_cfu_file <- function(path, name = basename(path), csv_format = "auto", shee
 column_is_numeric_like <- function(x) {
   if (is.numeric(x)) return(any(!is.na(x)))
   if (is.logical(x) || inherits(x, c("Date", "POSIXt"))) return(FALSE)
-  x <- as.character(x)
-  x <- x[!is.na(x) & nzchar(trimws(x))]
-  if (length(x) == 0) return(FALSE)
-  mean(!is.na(suppressWarnings(as.numeric(x)))) >= 0.5
+  filled <- !is.na(x) & nzchar(trimws(as.character(x)))
+  if (!any(filled)) return(FALSE)
+  is_number <- if (is.null(attr(x, "mixed_marks"))) !is.na(count_values(x)) else !is.na(decimal_mark_evidence(x))
+  mean(is_number[filled]) >= 0.5
 }
 
 column_is_empty <- function(x) all(is.na(x) | !nzchar(trimws(as.character(x))))
@@ -1539,7 +1577,7 @@ plan_table_layout <- function(df, layout = "auto") {
   # 1, 2, 3) or a sample called "Vector" in a wide table. It is ids only when
   # it holds small whole numbers and the other value columns do not.
   small_whole <- function(p) {
-    v <- suppressWarnings(as.numeric(df[[p]]))
+    v <- count_values(df[[p]])
     v <- v[!is.na(v)]
     length(v) > 0 && all(v == round(v)) && max(abs(v)) < 1000
   }
@@ -1611,7 +1649,7 @@ plan_table_layout <- function(df, layout = "auto") {
   # id columns of a long table. A sample that was sterilised (a column of
   # zeros) is not that: it does not cycle through a set of values.
   id_like <- vapply(values$pos, function(p) {
-    v <- suppressWarnings(as.numeric(df[[p]]))
+    v <- count_values(df[[p]])
     v <- v[!is.na(v)]
     counts <- table(v)
     length(counts) >= 2 && length(counts) < length(v) && all(v == round(v)) && max(abs(v)) < 1000 &&
@@ -1627,7 +1665,7 @@ plan_table_layout <- function(df, layout = "auto") {
 wide_cell_values <- function(x) {
   if (is.numeric(x)) return(list(value = as.numeric(x), blank = is.na(x)))
   chr <- as.character(x)
-  list(value = suppressWarnings(as.numeric(chr)), blank = is.na(chr) | !nzchar(trimws(chr)))
+  list(value = count_values(x), blank = is.na(chr) | !nzchar(trimws(chr)))
 }
 
 # Names for the columns a reshape adds, kept clear of the id columns it keeps.
@@ -1810,12 +1848,26 @@ import_cfu_file <- function(path, name = basename(path), csv_format = "auto", sh
   if (!isTRUE(read$ok)) return(import_failure(read$message, info))
   plan <- plan_table_layout(read$data, layout)
   if (identical(plan$layout, "unreadable")) return(import_failure(plan$how, info))
+  # A column with both decimal marks stops the import when the figure would read
+  # numbers, doses or times from it; an unused one is left as written.
+  refused <- function(cols) unlist(lapply(cols, function(col) attr(read$data[[col]], "mixed_marks")))[1]
+  if (!identical(plan$layout, "long")) {
+    kept <- plan$id_pos[plan$columns$role[match(plan$id_pos, plan$columns$pos)] != "aux"]
+    refusal <- refused(c(plan$value_pos, kept))
+    if (!is.null(refusal)) return(import_failure(refusal, info))
+    info$number_notes <- c(info$number_notes, unlist(info$column_notes[plan$value_pos]))
+  }
   info$layout <- plan$layout
   info$layout_how <- if (identical(plan$how, "set by hand")) "set by hand" else "detected automatically"
   if (identical(plan$layout, "long")) {
     dat <- read$data
     names(dat) <- repair_names_unique(names(dat))
     roles <- guess_roles(dat)
+    if (!is.null(info$column_notes)) names(info$column_notes) <- names(dat)
+    used <- unlist(roles[c("cfu", "concentration", "time")])
+    used <- used[used %in% names(dat) & (used == roles$cfu | vapply(used, function(u) u %in% names(dat) && column_is_numeric_like(dat[[u]]), logical(1)))]
+    refusal <- refused(match(used, names(dat)))
+    if (!is.null(refusal)) return(import_failure(refusal, info))
   } else {
     shaped <- if (identical(plan$layout, "wide_samples")) reshape_wide_samples(read$data, plan)
               else reshape_wide_reps(read$data, plan)
@@ -1843,7 +1895,7 @@ import_sentences <- function(info, mapping = NULL) {
   if (isTRUE(info$skipped_lines > 0)) {
     out <- c(out, paste0("Skipped ", count_phrase(info$skipped_lines, "line"), " above the header row."))
   }
-  out <- c(out, info$number_notes)
+  out <- c(out, info$number_notes, if (is.null(info$reshape)) unlist(info$column_notes[mapping$cfu], use.names = FALSE))
   hand <- identical(info$layout_how, "set by hand")
   if (!is.null(info$reshape)) {
     out <- c(out, paste0(info$reshape$text, if (hand) " Table layout is set by hand; set it to Detect automatically to let the app choose."

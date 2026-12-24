@@ -522,11 +522,11 @@ ok("svglite, car and systemfonts are listed", grepl('"svglite"', launcher) && gr
 cat("\n-- CFU-R1-01, 02, 03, 04, 08: checks added after the outside read --\n")
 # ===========================================================================
 # A wide decimal-comma sheet with repeated sample headers, one column holding TNTC.
-wide <- import_cfu_file(tmp_file(c("Time (min);EV;EV;gp75;gp75", "0;1,5E+08;2,5E+08;1,2E+08;TNTC", "60;4,1E+08;3.900.000;3,5E+05;2,9E+05")), "wide.csv")
+wide <- import_cfu_file(tmp_file(c("Time (min);EV;EV;mut75;mut75", "0;1,5E+08;2,5E+08;1,2E+08;TNTC", "60;4,1E+08;3.900.000;3,5E+05;2,9E+05")), "wide.csv")
 long <- wide$data; long$CFU <- suppressWarnings(as.numeric(long$CFU))
 ok("repeated headers: every cell of every column is read with its own mark",
    near(sort(long$CFU[long$Sample == "EV"]) / sort(c(1.5e8, 2.5e8, 4.1e8, 3.9e6)), rep(1, 4)) &&
-     near(sort(long$CFU[long$Sample == "gp75"]) / sort(c(1.2e8, 3.5e5, 2.9e5)), rep(1, 3)), long$CFU)
+     near(sort(long$CFU[long$Sample == "mut75"]) / sort(c(1.2e8, 3.5e5, 2.9e5)), rep(1, 3)), long$CFU)
 # Dunnett against a control in the middle of the dose order.
 for (adj in c("dunnettx", "none")) {
   mid <- run_contrast(prep(grid3), "concentration_vs_control", "BH", "50", "global", adj)
@@ -650,6 +650,57 @@ eval(bquote(drive(uneven_panels, MAP, list(stats_method = "dunn", comparison = "
 ok("and the caption says the two-group panel is untested", grepl("Dunn's test (normal approximation) on log10(CFU)", cap_sub$cap, fixed = TRUE) &&
      grepl("panels with two groups are not tested", cap_sub$cap), cap_sub$cap)
 ok("a small-n row says the p value is an approximation", all(grepl("normal approximation, rough with fewer than five", dt$message)), dt$message)
+
+# ===========================================================================
+cat("\n-- CFU-V1-02, 04, 05: only counts are read as counts --\n")
+# ===========================================================================
+sheet <- function(sep, cells, head = "CFU", treat = rep("t", length(cells)), sample = rep("A", length(cells))) {
+  if (sep == ",") cells <- paste0('"', cells, '"')
+  import_cfu_file(tmp_file(c(paste("Sample", "Treatment", "Time", "Replicate", head, sep = sep),
+                             paste(sample, treat, "0", seq_along(cells), cells, sep = sep))), "s.csv")
+}
+counts <- function(imp, col = "CFU") mapped_roles(imp$data, list(sample = "Sample", concentration = "Treatment", time = "Time", replicate = "Replicate", cfu = col))$cfu
+tntc <- rep("TNTC", 4)
+mostly_text <- list(
+  list("semicolon, 1,5E+08", ";", c("1,5E+08", "2,5E+07"), c(1.5e8, 2.5e7)), list("tab, 1,5E+08", "\t", "1,5E+08", 1.5e8),
+  list("semicolon, 1.5E+08", ";", "1.5E+08", 1.5e8), list("comma, 1,400,000", ",", c("1,400,000", "2,000,000"), c(1.4e6, 2e6)),
+  list("semicolon, 1.234.567", ";", "1.234.567", 1234567), list("semicolon, 15.000 and 12.000", ";", c("15.000", "12.000"), c(15000, 12000))
+)
+for (k in mostly_text) {
+  imp <- sheet(k[[2]], c(k[[3]], tntc)); v <- counts(imp)
+  ok(paste("mostly TNTC,", k[[1]]), near(v[seq_along(k[[4]])] / k[[4]], rep(1, length(k[[4]]))) && all(is.na(v[-seq_along(k[[4]])])), v)
+}
+ok("the reading is the same whichever side has the majority",
+   identical(counts(sheet(";", c("15.000", "12.000", "TNTC"))), counts(sheet(";", c("15.000", "12.000", tntc)))[1:3]))
+ok("a cell that can be read two ways is pointed out beside a TNTC majority",
+   any(grepl("Check the column 'CFU': '15.000' can be read two ways and was read as 15000", import_sentences(imp$info))), import_sentences(imp$info))
+imp <- sheet(";", c("1,5E+08", "2.5E+08", tntc))
+ok("two marks beside a TNTC majority are refused", !imp$ok && grepl("mixes decimal points and decimal commas", imp$message), imp$message)
+# A header that says nothing, chosen by hand in the column menu.
+imp <- sheet(";", c("15.000", "12.000", tntc), head = "Result"); map5 <- list(sample = "Sample", cfu = "Result")
+ok("a mostly-text column chosen by hand is read, and pointed out, the same way", near(counts(imp, "Result")[1:2], c(15000, 12000)) &&
+     any(grepl("'15.000' can be read two ways", import_sentences(imp$info, map5))) && !any(grepl("two ways", import_sentences(imp$info))), import_sentences(imp$info, map5))
+imp <- sheet(";", c("1.5", "2,5", tntc), head = "Result")
+refusal <- tryCatch({ counts(imp, "Result"); "" }, error = conditionMessage)
+ok("or refused in the same sentence", imp$ok && grepl("'Result' mixes decimal points and decimal commas", refusal), refusal)
+drive(tmp_file(c("Sample;Treatment;Time;Replicate;CFU", "A;PBS;0;1;TNTC", "A;PBS;0;2;TNTC", "A;PBS;0;3;TNTC", "A;phage;0;1;15.000", "A;phage;0;2;12.000")), MAP, list(), {
+  ok("in the app: plotted as 15000 and 12000, three rows counted as not numbers, QC the same",
+     near(cfu_data()$cfu, c(15000, 12000)) && dropped_rows()$non_numeric == 3 && raw_qc_summary(raw_data(), column_mapping())$value[2] == 3)
+})
+# Names are names, whatever they look like.
+for (sep in c(";", "\t")) {
+  where <- if (sep == ";") "semicolon file:" else "tab file:"
+  imp <- sheet(sep, c("1e8", "2e8", "3e8", "4e8"), sample = c("7.002", "WT", "7.011", "7,5"), treat = c("10,000", "1.500", "0,5", "PBS"))
+  ok(paste(where, "sample and treatment names stay as written"), isTRUE(all(imp$data$Sample == c("7.002", "WT", "7.011", "7,5")) &&
+       all(imp$data$Treatment == c("10,000", "1.500", "0,5", "PBS"))), c(imp$message, imp$data$Sample, imp$data$Treatment))
+  imp <- sheet(sep, c("1e8", "2e8", "3e8"), sample = c("7.002", "WT", "7.011"), treat = c("10,000", "1,000", "PBS"))
+  ok(paste(where, "names that look like thousands too, with nothing in the banner"), isTRUE(all(imp$data$Sample == c("7.002", "WT", "7.011"))) &&
+       isTRUE(all(imp$data$Treatment == c("10,000", "1,000", "PBS"))) && !any(grepl("Sample|Treatment", import_sentences(imp$info))), c(imp$data$Sample, imp$data$Treatment, import_sentences(imp$info)))
+}
+notes <- import_cfu_file(tmp_file(c("Sample;Treatment;Time;Replicate;CFU;Notes", "A;c;0;1;1,5E+08;1.5", "A;c;0;2;2,5E+08;2,5")), "n.csv")
+ok("a column the figure does not use cannot refuse the file", isTRUE(notes$ok) && near(counts(notes), c(1.5e8, 2.5e8)) && isTRUE(all(notes$data$Notes == c("1.5", "2,5"))), notes$message)
+dose <- import_cfu_file(tmp_file(c("Sample;Dose;CFU", "A;0.5;1e8", "A;0,5;2e8")), "n.csv")
+ok("a dose column with both marks still is: 0.5 and 0,5 would be two doses", !dose$ok && grepl("'Dose' mixes", dose$message), dose$message)
 
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

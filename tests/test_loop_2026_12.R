@@ -786,6 +786,8 @@ if (requireNamespace("writexl", quietly = TRUE)) {
   got <- as_read(list(file = x), ext = ".xlsx")
   ok("Excel too", same_rows(got, c(rows_wt, rows_ko)), got)
 } else cat("  SKIP  Excel: writexl is not installed\n")
+said <- import_sentences(import_cfu_file(tmp_file(sheets[[1]]), "w.csv")$info)
+ok("the banner names the decimal comma once, not once per sample", sum(grepl("decimal comma", said)) == 1, said)
 got <- as_read(c("Time (min),WT,KO", "0,1.5E+08,TNTC", "60,1.5E+07,TNTC"))
 ok("a strain that was never countable is a sample with no counts, not the sample names", same_rows(got, c("WT||0|150000000", "WT||60|15000000", "KO||0|-", "KO||60|-")), got)
 got <- as_read(c("Treatment,WT,KO", "PBS,1.5E+08,2.5E+06", "phage,2.5E+08,TNTC", "phage,1.5E+07,TNTC"))

@@ -1887,7 +1887,9 @@ import_cfu_file <- function(path, name = basename(path), csv_format = "auto", sh
     kept <- plan$id_pos[plan$columns$role[match(plan$id_pos, plan$columns$pos)] != "aux"]
     refusal <- refused(c(plan$value_pos, kept))
     if (!is.null(refusal)) return(import_failure(refusal, info))
-    info$number_notes <- c(info$number_notes, unlist(info$column_notes[plan$value_pos]))
+    # The mark is named once, with one example, however many samples share it.
+    notes <- c(info$number_notes, unlist(info$column_notes[plan$value_pos]))
+    info$number_notes <- notes[!(grepl("^Numbers read with", notes) & duplicated(sub(" \\(.*$", "", notes)))]
   }
   info$layout <- plan$layout
   info$layout_how <- if (identical(plan$how, "set by hand")) "set by hand" else "detected automatically"

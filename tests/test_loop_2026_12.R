@@ -594,5 +594,32 @@ drive(timed("Time"), modifyList(MAP, list(col_time = "Time")), list(), {
 })
 Sys.setenv(CFU_PAPER_STYLE = file.path(tempdir(), "no_paper_style.json"))
 
+# ===========================================================================
+cat("\n-- CFU-V1-01: Tukey is not named where Sidak ran --\n")
+# ===========================================================================
+vs <- suppressMessages(run_contrast(ow, "concentration_vs_control", "BH", "a", "global", "tukey"))
+raw_p <- run_contrast(ow, "concentration_vs_control", "none", "a", "global", "none")$p.value
+ok("against a control the p values are Sidak's, 1-(1-p)^2, as before", near(vs$p.value, 1 - (1 - raw_p)^2, 1e-9), vs$p.value)
+ok("the test column names Sidak and a note says why",
+   all(grepl("Sidak", vs$test) & !grepl("Tukey", vs$test) & grepl("Tukey HSD covers all pairs", vs$message)) && all(vs$emmeans_adjust == "sidak"), c(vs$test, vs$message))
+all_pairs <- run_contrast(ow, "concentration_all", "BH", "a", "global", "tukey")
+ok("all pairs are still Tukey's, and called so", near(sort(all_pairs$p.value), sort(unname(ref_tukey <- TukeyHSD(aov(log10_cfu ~ concentration_label, ow))$concentration_label[, "p adj"])), 1e-4) &&
+     all(grepl("Tukey HSD", all_pairs$test)) && all(is.na(all_pairs$message)))
+two <- droplevels(filter(ow, concentration_label != "c"))
+one_pair <- suppressMessages(run_contrast(two, "concentration_vs_control", "BH", "a", "global", "tukey"))
+ok("one treatment and a control: no family to adjust, so p equals TukeyHSD's",
+   near(one_pair$p.value, unname(TukeyHSD(aov(log10_cfu ~ concentration_label, two))$concentration_label[, "p adj"]), 1e-6))
+rel <- NULL
+eval(bquote(drive(text3, MAP, list(stats_method = "emmeans_tukey", comparison = "concentration_vs_control"),
+                  { .(grab); rel <<- list(current_anova()$pairwise_family[1], reproducible_script(), figure_qa()) })))
+ok("caption, subtitle and the ANOVA note say Sidak", grepl("Sidak", cap_sub$cap) && grepl("Stars show Sidak-adjusted comparisons: ns, * p<0.05", cap_sub$sub, fixed = TRUE) &&
+     grepl("reports Sidak-adjusted contrasts", rel[[1]]) && !any(grepl("Tukey", unlist(cap_sub))), c(unlist(cap_sub), rel[[1]]))
+ok("and so does the figure the exported script draws", {
+  dir <- tempfile(); dir.create(dir); writeLines(c(rel[[2]], "writeLines(c(p$labels$caption, p$labels$subtitle), 'labels.txt')"), file.path(dir, "f.R"))
+  old <- setwd(dir); system2(file.path(R.home("bin"), "Rscript"), "f.R", stdout = FALSE, stderr = FALSE); setwd(old)
+  got <- if (file.exists(file.path(dir, "labels.txt"))) paste(readLines(file.path(dir, "labels.txt")), collapse = " ") else ""
+  grepl("Sidak", got) && !grepl("Tukey", got)
+})
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

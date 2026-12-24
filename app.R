@@ -485,11 +485,13 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
 # star-annotated figure reads as protected post-hoc testing, so the app now
 # offers the classical post-hoc procedures instead of only implying them.
 is_emmeans_method <- function(m) {
-  isTRUE((m %||% "") %in% c("emmeans", "emmeans_tukey", "emmeans_dunnett"))
+  isTRUE((m %||% "") %in% c("emmeans", "emmeans_tukey", "emmeans_dunnett", "emmeans_sidak"))
 }
 
+# "emmeans_sidak" is not a menu choice: it is what emmeans runs when Tukey is
+# asked for on comparisons with a control (see run_contrast).
 emmeans_adjust_for <- function(m) {
-  switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "none")
+  switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "emmeans_sidak" = "sidak", "none")
 }
 
 # What the statistics table in front of the figure actually is, read off the
@@ -505,7 +507,7 @@ effective_statistics <- function(stats, stats_method = "welch") {
   test <- as.character(stats[["test"]][1] %||% "")
   emm <- as.character(stats[["emmeans_adjust"]][1] %||% "none")
   method <- if (grepl("emmeans", test, fixed = TRUE)) {
-    switch(emm, "tukey" = "emmeans_tukey", "dunnettx" = "emmeans_dunnett", "emmeans")
+    switch(emm, "tukey" = "emmeans_tukey", "dunnettx" = "emmeans_dunnett", "sidak" = "emmeans_sidak", "emmeans")
   } else if (grepl("^Wilcoxon", test)) "wilcoxon"
     else if (grepl("^Dunn", test)) "dunn"
     else if (grepl("^Student", test)) "student"
@@ -521,7 +523,7 @@ DEFAULT_SUBTITLE <- "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01
 default_subtitle_for <- function(eff, marks_shown = TRUE) {
   if (!isTRUE(eff$ran) || !isTRUE(marks_shown)) return(NULL)
   fw <- emmeans_adjust_for(eff$stats_method)
-  what <- if (identical(fw, "tukey")) "Tukey HSD" else if (identical(fw, "dunnettx")) "Dunnett" else
+  what <- if (identical(fw, "tukey")) "Tukey HSD" else if (identical(fw, "dunnettx")) "Dunnett" else if (identical(fw, "sidak")) "Sidak-adjusted" else
     switch(eff$p_adjust, "BH" = "BH-adjusted", "holm" = "Holm-adjusted", "bonferroni" = "Bonferroni-adjusted",
            "none" = "uncorrected", paste0(eff$p_adjust, "-adjusted"))
   sym <- if (!identical(fw, "none") || identical(eff$p_adjust, "none")) "p" else "q"
@@ -541,9 +543,10 @@ stats_caption <- function(stats_method, p_adjust) {
     "emmeans" = "linear model + emmeans on log10(CFU)",
     "emmeans_tukey" = "linear model + emmeans on log10(CFU), Tukey HSD post-hoc",
     "emmeans_dunnett" = "linear model + emmeans on log10(CFU), Dunnett post-hoc versus the control",
+    "emmeans_sidak" = "linear model + emmeans on log10(CFU), Sidak-adjusted comparisons with the control",
     "statistical test"
   )
-  # Tukey and Dunnett carry their own family-wise control; reporting a second
+  # Tukey, Dunnett and Sidak carry their own family-wise control; reporting a second
   # correction on top would describe a procedure that did not run.
   if (is_emmeans_method(stats_method) && !identical(emmeans_adjust_for(stats_method), "none")) {
     return(paste0(test_txt, "; family-wise error controlled by that procedure"))
@@ -1953,6 +1956,7 @@ pairwise_family_note <- function(stats_method) {
     stats_method %||% "welch",
     "emmeans_tukey" = "The Statistics tab reports Tukey HSD contrasts from THIS model: a protected post-hoc family.",
     "emmeans_dunnett" = "The Statistics tab reports Dunnett contrasts against the control from THIS model: a protected post-hoc family.",
+    "emmeans_sidak" = "The Statistics tab reports Sidak-adjusted contrasts against the control from THIS model. Tukey HSD covers all pairs, so emmeans applied Sidak's correction to these comparisons instead.",
     "emmeans" = "The Statistics tab reports unadjusted emmeans contrasts from THIS model, corrected by the app's own multiple-comparison setting.",
     "wilcoxon" = "The Statistics tab reports pairwise Wilcoxon rank-sum tests, corrected across that family. They are the nonparametric partner of this omnibus test, not a Dunn post-hoc.",
     "dunn" = "The Statistics tab reports Dunn's test, the rank-based post-hoc of a Kruskal-Wallis test. Its ranks are pooled within each panel, while the omnibus above ranks every group in the figure together, so the two do not share one ranking unless there is a single panel.",
@@ -2639,6 +2643,17 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
     tibble(message = conditionMessage(e))
   })
 
+  # Tukey's distribution is that of ALL pairs. Asked for it on comparisons with a
+  # control, emmeans applies Sidak's correction instead and says so on the R
+  # console only. `emm_ran` is the adjustment in its own summary; it names none
+  # when a panel has a single contrast, where there is no family to adjust for.
+  result <- suppressMessages(summary(result))
+  mesg <- grep("P value adjustment", attr(result, "mesg"), value = TRUE)
+  emm_ran <- if (length(mesg) > 0) sub("^.*adjustment: ([A-Za-z]+) method.*$", "\\1", mesg[1]) else emm_adjust
+  sidak_note <- if (identical(emm_adjust, "tukey") && identical(emm_ran, "sidak")) paste(
+    "Tukey HSD covers all pairs, so Sidak's correction was applied to these comparisons with the control.",
+    "Choose Dunnett for the usual procedure against a control, or All treatment pairs for Tukey HSD.") else NA_character_
+
   out <- as_tibble(as.data.frame(result))
   if (nrow(out) == 0) return(out)
   if (!"p.value" %in% names(out)) return(out)
@@ -2661,7 +2676,7 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   # The interval of the same contrasts under the same adjustment, in the same
   # row order, and the replicates behind each side. Hedges' g is left out: these
   # contrasts share one residual variance, which is not its denominator.
-  ci <- tryCatch(as.data.frame(stats::confint(con, level = 0.95, adjust = emm_adjust)), error = function(e) NULL)
+  ci <- tryCatch(suppressMessages(as.data.frame(stats::confint(con, level = 0.95, adjust = emm_adjust))), error = function(e) NULL)
   lims <- if (is.null(ci) || nrow(ci) != nrow(out)) NULL else
     ci[intersect(c("lower.CL", "asymp.LCL", "upper.CL", "asymp.UCL"), names(ci))]
   has_ci <- !is.null(lims) && ncol(lims) == 2
@@ -2698,19 +2713,20 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
     mutate(
       test = paste0(
         "Linear model + emmeans on log10(CFU)",
-        switch(emm_adjust,
+        switch(emm_ran,
                "tukey" = ", Tukey HSD across all pairs within each panel",
                "dunnettx" = ", Dunnett versus the control within each panel",
+               "sidak" = ", Sidak-adjusted comparisons with the control within each panel",
                "")
       ),
       unit_of_replication = unit,
-      emmeans_adjust = emm_adjust,
+      emmeans_adjust = emm_ran,
       estimate_log10_difference = estimate,
       fold_change = 10^estimate,
-      message = if (is.na(dunnett_note)) NA_character_ else dunnett_note,
+      message = if (!is.na(dunnett_note)) dunnett_note else sidak_note,
       fold_change_low = 10^conf.low,
       fold_change_high = 10^conf.high,
-      # A Tukey or Dunnett interval covers its whole panel at once; the plain
+      # A Tukey, Dunnett or Sidak interval covers its whole panel at once; the plain
       # emmeans interval, like the t-test ones, covers one comparison.
       interval = if (emm_adjusted) "95% CI, simultaneous within each panel" else "95% CI, one comparison at a time",
       hedges_g = NA_real_

@@ -420,7 +420,7 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
       "SD" = "bars show the geometric mean, error bars the geometric mean x/÷ 10^SD of log10(CFU)",
       "SEM" = "bars show the geometric mean, error bars the geometric mean x/÷ 10^SEM of log10(CFU)",
       "95% CI" = "bars show the geometric mean with a 95% CI computed on log10(CFU) and back-transformed",
-      "IQR" = "intervals show the median and IQR (Q1-Q3) computed on log10(CFU) and back-transformed",
+      "IQR" = "centres show the geometric mean, error bars the interquartile range (Q1-Q3) computed on log10(CFU) and back-transformed",
       "Range (min-max)" = "intervals show the min-max range of the replicates",
       paste0("error bars: ", error_type, " computed on log10(CFU) and back-transformed")
     ))
@@ -430,7 +430,8 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
     "SD" = paste0("error bars show mean ± SD", scale_txt),
     "SEM" = paste0("error bars show mean ± SEM", scale_txt),
     "95% CI" = paste0("error bars show mean with 95% CI", scale_txt),
-    "IQR" = "intervals show median IQR (Q1-Q3)",
+    # The drawn centre is the mean in every mode; no median is on the figure.
+    "IQR" = paste0("centres show the mean, error bars the interquartile range (Q1-Q3)", scale_txt),
     "Range (min-max)" = "intervals show min-max range",
     paste0("error bars: ", error_type)
   )
@@ -446,6 +447,40 @@ is_emmeans_method <- function(m) {
 
 emmeans_adjust_for <- function(m) {
   switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "none")
+}
+
+# What the statistics table in front of the figure actually is, read off the
+# table: the caption, the default subtitle and the notes name this, not the menu
+# choice. The two differ when a survival figure is asked for an emmeans method
+# (Welch runs), when Dunnett is asked for on an all-pairs comparison (it is not
+# defined there), and when no test could run at all. NULL means "not known":
+# the caption then falls back on the settings, as an older script expects.
+effective_statistics <- function(stats, stats_method = "welch") {
+  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none")
+  if (!is.data.frame(stats) || nrow(stats) == 0 || !"p.value" %in% names(stats)) return(none)
+  if (!any(is.finite(stats$p.value))) return(none)
+  test <- as.character(stats[["test"]][1] %||% "")
+  emm <- as.character(stats[["emmeans_adjust"]][1] %||% "none")
+  method <- if (grepl("emmeans", test, fixed = TRUE)) {
+    switch(emm, "tukey" = "emmeans_tukey", "dunnettx" = "emmeans_dunnett", "emmeans")
+  } else if (grepl("^Wilcoxon", test)) "wilcoxon"
+    else if (grepl("^Student", test)) "student"
+    else "welch"
+  list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
+}
+
+DEFAULT_SUBTITLE <- "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"
+
+# The subtitle the app writes by itself, for the test that ran. Text the user
+# typed is never touched; only the untouched default follows the statistics.
+default_subtitle_for <- function(eff, marks_shown = TRUE) {
+  if (!isTRUE(eff$ran) || !isTRUE(marks_shown)) return(NULL)
+  fw <- emmeans_adjust_for(eff$stats_method)
+  what <- if (identical(fw, "tukey")) "Tukey HSD" else if (identical(fw, "dunnettx")) "Dunnett" else
+    switch(eff$p_adjust, "BH" = "BH-adjusted", "holm" = "Holm-adjusted", "bonferroni" = "Bonferroni-adjusted",
+           "none" = "uncorrected", paste0(eff$p_adjust, "-adjusted"))
+  sym <- if (!identical(fw, "none") || identical(eff$p_adjust, "none")) "p" else "q"
+  paste0("Stars show ", what, " comparisons: ns, * ", sym, "<0.05, ** ", sym, "<0.01, *** ", sym, "<0.001")
 }
 
 # Names the statistical test + multiple-comparison correction for figure captions.
@@ -3230,7 +3265,8 @@ figure_key_mapping <- function(dat, sumdat, plot_mode, input, bar_palette = NULL
 }
 
 make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input, bar_palette = NULL,
-                          key_on_figure = NULL, sample_palette = NULL, time_palette = NULL) {
+                          key_on_figure = NULL, sample_palette = NULL, time_palette = NULL,
+                          stats_run = NULL) {
   # Style settings, defaulted individually. The app always supplies these from
   # its UI, but the exported script hands over a plain list a user may edit by
   # hand, and a missing numeric reaches theme_classic(base_size = NULL) and
@@ -3295,6 +3331,17 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   subtitle_text <- if (isTRUE(input$show_subtitle)) input$plot_subtitle else NULL
   if (identical(input$comparison, "none") && isTRUE(input$hide_subtitle_no_stats)) {
     subtitle_text <- NULL
+  }
+  # What ran (effective_statistics). An exported script carries it in settings;
+  # without it the caption falls back on the settings the user chose.
+  stats_run <- stats_run %||% input$stats_run
+  # The Publication preset's default is the same sentence without "ns".
+  no_ns <- sub("ns, ", "", DEFAULT_SUBTITLE, fixed = TRUE)
+  if (!is.null(stats_run) && isTRUE(subtitle_text %in% c(DEFAULT_SUBTITLE, no_ns))) {
+    marked <- !identical(input$comparison %||% "auto", "concentration_all")
+    without_ns <- identical(subtitle_text, no_ns)
+    subtitle_text <- default_subtitle_for(stats_run, marks_shown = marked)
+    if (without_ns && !is.null(subtitle_text)) subtitle_text <- sub("ns, ", "", subtitle_text, fixed = TRUE)
   }
   plot_theme <- input$plot_theme %||% "classic"
   axis_col <- input$axis_color %||% "grey15"
@@ -3418,7 +3465,8 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     lod_caption <- if ("lod_substituted" %in% names(dat) &&
                        any(dat$lod_substituted, na.rm = TRUE)) {
       paste0(sum(dat$lod_substituted, na.rm = TRUE),
-             " well(s) were at or below the limit of detection and were censored at it")
+             " well(s) were at or below the limit of detection and were ",
+             if (identical(input$lod_rule, "half")) "set to half of it" else "censored at it")
     } else NULL
     caption_parts <- c(error_type_caption(error_type, variation_display, y_mode, is_survival),
                        survival_caption, n_caption, lod_caption)
@@ -3434,7 +3482,13 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       !(identical(resolved_cmp, "time") && is_survival) &&
       !(identical(resolved_cmp, "time") && no_time) &&
       !(resolved_cmp %in% c("concentration_vs_control", "concentration_all") && no_treatment)
+    if (stats_ran && !is.null(stats_run) && !isTRUE(stats_run$ran)) {
+      stats_ran <- FALSE
+      caption_parts <- c(caption_parts, "no statistical test could be run on these groups")
+    }
     if (stats_ran) {
+      ran_method <- stats_run$stats_method %||% input$stats_method
+      ran_adjust <- stats_run$p_adjust %||% input$p_adjust
       # A paired between-construct test rests on a claim the data cannot prove,
       # so the figure has to state that the claim was made.
       if (is_survival && isTRUE(input$surv_match_replicates) &&
@@ -3444,9 +3498,11 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       }
       caption_parts <- c(caption_parts, if (identical(resolved_cmp, "survival_vs_zero") && is_survival) {
         paste0("one-sample t-test of the log10 survival ratio against no change; ",
-               sub("^.*; ", "", stats_caption(input$stats_method, input$p_adjust)))
+               sub("^.*; ", "", stats_caption(ran_method, ran_adjust)))
+      } else if (is_survival && !is.null(stats_run)) {
+        sub("on log10(CFU)", "on the log10 survival ratio", stats_caption(ran_method, ran_adjust), fixed = TRUE)
       } else {
-        stats_caption(input$stats_method, input$p_adjust)
+        stats_caption(ran_method, ran_adjust)
       })
       # When more pairs were tested than the plot can annotate, the figure must
       # say which pair its stars refer to.
@@ -3848,7 +3904,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
 }
 
 make_reveal_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, step = NULL, bar_palette = NULL,
-                             sample_palette = NULL, time_palette = NULL) {
+                             sample_palette = NULL, time_palette = NULL, stats_run = NULL) {
   reveal <- reveal_data(dat, sumdat, plot_mode)
   if (!is.null(step)) {
     step <- max(1, min(step, nrow(reveal$groups)))
@@ -3866,12 +3922,13 @@ make_reveal_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, 
     input = input,
     bar_palette = bar_palette,
     sample_palette = sample_palette,
-    time_palette = time_palette
+    time_palette = time_palette,
+    stats_run = stats_run
   )
 }
 
 make_animated_cfu_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, bar_palette = NULL,
-                                   sample_palette = NULL, time_palette = NULL) {
+                                   sample_palette = NULL, time_palette = NULL, stats_run = NULL) {
   validate(need(requireNamespace("gganimate", quietly = TRUE), "Package gganimate is required for GIF export."))
   validate(need(requireNamespace("gifski", quietly = TRUE), "Package gifski is required for GIF export."))
 
@@ -3892,7 +3949,8 @@ make_animated_cfu_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, i
     input = input,
     bar_palette = bar_palette,
     sample_palette = sample_palette,
-    time_palette = time_palette
+    time_palette = time_palette,
+    stats_run = stats_run
   ) +
     gganimate::transition_manual(frame) +
     labs(caption = "Reveal step {current_frame}")
@@ -4661,6 +4719,10 @@ ui <- fluidPage(
         "Linear model + emmeans, Tukey HSD post-hoc" = "emmeans_tukey",
         "Linear model + emmeans, Dunnett vs control" = "emmeans_dunnett"
       ), selected = "welch"),
+      conditionalPanel(
+        "input.plot_mode == 'survival' && (input.stats_method || '').indexOf('emmeans') == 0",
+        helpText("Linear-model tests are not available on a survival readout: survival vs no change is a one-sample t-test and the other comparisons run as Welch t-tests. The caption and the Statistics tab name the test that ran.")
+      ),
       helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
       helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row."),
       selectInput("p_adjust", "Multiple-comparison correction", choices = c("BH", "holm", "bonferroni", "none"), selected = "BH"),
@@ -4720,7 +4782,7 @@ ui <- fluidPage(
       helpText("Switching units converts the numbers, so the physical figure stays the same size. The preview above the export buttons is drawn at exactly this geometry, so the font sizes you see are the font sizes you get."),
       tags$hr(),
       textInput("plot_title", "Plot title", value = "CFU assay summary"),
-      textInput("plot_subtitle", "Plot subtitle", value = "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"),
+      textInput("plot_subtitle", "Plot subtitle", value = DEFAULT_SUBTITLE),
       checkboxInput("show_subtitle", "Show subtitle", value = TRUE),
       checkboxInput("hide_subtitle_no_stats", "Hide subtitle when statistics are set to None", value = TRUE),
       checkboxInput("show_method_caption", "Show methods caption (error-bar type, test, correction)", value = TRUE),
@@ -6204,8 +6266,18 @@ server <- function(input, output, session) {
 
   emmeans_adjust <- reactive(emmeans_adjust_for(input$stats_method))
 
+  # What current_stats() turned out to be, for the caption and the notes.
+  stats_run <- reactive({
+    if (identical(active_comparison(), "none")) return(NULL)
+    effective_statistics(current_stats(), input$stats_method %||% "welch")
+  })
+  # The method the relationship note describes: what ran, when something did.
+  pairwise_method <- reactive(if (isTRUE(stats_run()$ran)) stats_run()$stats_method else input$stats_method)
+
   current_anova <- reactive({
-    run_anova(plot_data(), input$stats_method)
+    out <- run_anova(plot_data(), input$stats_method)
+    if ("pairwise_family" %in% names(out)) out$pairwise_family <- pairwise_family_note(pairwise_method())
+    out
   })
 
   current_annotation <- reactive({
@@ -6394,7 +6466,8 @@ server <- function(input, output, session) {
       input = input,
       bar_palette = bar_palette(),
       sample_palette = colour_registry()$samples,
-      time_palette = colour_registry()$times
+      time_palette = colour_registry()$times,
+      stats_run = stats_run()
     )
   })
 
@@ -6441,7 +6514,8 @@ server <- function(input, output, session) {
       dat = plot_data(), sumdat = current_summary(), ann = current_annotation(),
       plot_mode = input$plot_mode, y_mode = input$y_mode, error_type = input$error_type,
       input = input, bar_palette = bar_palette(), key_on_figure = TRUE,
-      sample_palette = colour_registry()$samples, time_palette = colour_registry()$times
+      sample_palette = colour_registry()$samples, time_palette = colour_registry()$times,
+      stats_run = stats_run()
     )
   })
 
@@ -6531,7 +6605,7 @@ server <- function(input, output, session) {
   output$omnibus_relationship <- renderUI({
     tagList(
       tags$strong("How this table relates to the Statistics tab: "),
-      pairwise_family_note(input$stats_method),
+      pairwise_family_note(pairwise_method()),
       tags$br(),
       sprintf("Unit of replication: %s.", replication_unit_label(plot_data()))
     )
@@ -6619,7 +6693,8 @@ server <- function(input, output, session) {
         step = step,
         bar_palette = bar_palette(),
         sample_palette = colour_registry()$samples,
-        time_palette = colour_registry()$times
+        time_palette = colour_registry()$times,
+        stats_run = stats_run()
       ) +
         labs(caption = paste0("Reveal step ", step, " of ", total_steps))
       doc <- add_plot_slide(doc, step_plot)
@@ -6658,6 +6733,7 @@ server <- function(input, output, session) {
       max_variance_ratio = max_variance_ratio(current_assumptions()),
       plot_mode = input$plot_mode,
       active_comparison = active_comparison(),
+      statistics_run = stats_run() %||% "none requested",
       # CPS-1/CPS-2: a bundle has to say what n counted and what scale the
       # figure summarised on, or the numbers in it cannot be interpreted.
       replication = list(
@@ -6727,6 +6803,9 @@ server <- function(input, output, session) {
     # script reads them from settings exactly as the app reads the registry.
     settings$sample_palette <- as.list(colour_registry()$samples)
     settings$time_palette <- as.list(colour_registry()$times)
+    # Which test ran and how an LOD well was set, so the caption says the same.
+    settings$stats_run <- stats_run()
+    settings$lod_rule <- input$lod_rule
     dat_csv <- csv_literal(plot_data())
     sum_csv <- csv_literal(current_summary())
     ann_csv <- csv_literal(current_annotation())
@@ -6795,6 +6874,8 @@ server <- function(input, output, session) {
       exported_function_source("is_emmeans_method"),
       exported_function_source("emmeans_adjust_for"),
       exported_function_source("stats_caption"),
+      exported_function_source("DEFAULT_SUBTITLE"),
+      exported_function_source("default_subtitle_for"),
       exported_function_source("make_cfu_plot"),
       exported_function_source("legend_key_grob"),
       exported_function_source("legend_colour_table"),
@@ -6890,7 +6971,7 @@ server <- function(input, output, session) {
         input = input,
         bar_palette = bar_palette(),
         sample_palette = colour_registry()$samples,
-        time_palette = colour_registry()$times
+        time_palette = colour_registry()$times, stats_run = stats_run()
       )
       if (panel_mode()) {
         showNotification(
@@ -7046,7 +7127,7 @@ server <- function(input, output, session) {
                   dat = plot_data(), sumdat = current_summary(), plot_mode = input$plot_mode,
                   y_mode = input$y_mode, error_type = input$error_type, input = input,
                   bar_palette = bar_palette(), sample_palette = colour_registry()$samples,
-                  time_palette = colour_registry()$times)
+                  time_palette = colour_registry()$times, stats_run = stats_run())
                 rendered <- gganimate::animate(
                   anim$plot, nframes = max(anim$steps, round(input$animation_duration * input$animation_fps)),
                   fps = input$animation_fps, width = export_width(), height = export_height(),

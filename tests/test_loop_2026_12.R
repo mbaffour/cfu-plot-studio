@@ -247,6 +247,44 @@ drive(text3, MAP, list(comparison = "time"), {
 })
 
 # ===========================================================================
+cat("\n-- CFU-R1-04: the caption and subtitle name the test that ran --\n")
+# ===========================================================================
+cap_sub <- NULL
+grab <- quote({ p <- current_plot(); cap_sub <<- list(cap = one_line(p), sub = p$labels$subtitle) })
+eval(bquote(drive(text3, MAP, list(), .(grab))))
+ok("defaults: Welch, BH and the usual subtitle", grepl("Welch t-test on log10(CFU); Benjamini-Hochberg FDR correction", cap_sub$cap, fixed = TRUE) &&
+     identical(cap_sub$sub, base_settings$plot_subtitle), unlist(cap_sub))
+eval(bquote(drive(text3, MAP, list(stats_method = "emmeans_dunnett", p_adjust = "holm"), .(grab))))
+ok("Dunnett on a sample comparison is reported as what ran", !grepl("Dunnett", cap_sub$cap) && grepl("Holm correction", cap_sub$cap) &&
+     grepl("Holm-adjusted", cap_sub$sub), unlist(cap_sub))
+eval(bquote(drive(text3, MAP, list(p_adjust = "none"), .(grab))))
+ok("no correction: the subtitle does not claim BH", grepl("uncorrected.*p<0.05", cap_sub$sub) && !grepl("BH", cap_sub$sub), cap_sub$sub)
+eval(bquote(drive(text3, MAP, list(stats_method = "emmeans_tukey"), .(grab))))
+ok("Tukey: caption and subtitle agree", grepl("Tukey HSD", cap_sub$cap) && grepl("Tukey HSD", cap_sub$sub), unlist(cap_sub))
+eval(bquote(drive(text3, MAP, list(p_adjust = "none", plot_subtitle = "My own words, BH-adjusted"), .(grab))))
+ok("text the user typed is left alone", identical(cap_sub$sub, "My own words, BH-adjusted"))
+eval(bquote(drive(text3[text3$Sample == "A", ], MAP, list(), .(grab))))
+ok("one sample: no test is claimed", !grepl("t-test", cap_sub$cap) && grepl("no statistical test could be run", cap_sub$cap) && is.null(cap_sub$sub), unlist(cap_sub))
+eval(bquote(drive(text3, MAP, list(plot_mode = "survival", stats_method = "emmeans_tukey", comparison = "sample",
+                                   surv_baseline = "0 min", surv_readout = "120 min", surv_scale = "log10", surv_match_replicates = FALSE), {
+  .(grab)
+  ok("the manifest records the test that ran", identical(manifest_payload()$statistics_run$stats_method, "welch"))
+  ok("the ANOVA note no longer claims a Tukey family", !grepl("Tukey", current_anova()$pairwise_family[1]))
+  script <- tempfile(fileext = ".R"); writeLines(reproducible_script(), script)
+  env <- new.env(); old <- setwd(tempdir()); on.exit(setwd(old), add = TRUE)
+  suppressWarnings(source(script, local = env)); setwd(old)
+  ok("recreate_figure.R writes the same caption and subtitle",
+     identical(env$p$labels$caption, current_plot()$labels$caption) && identical(env$p$labels$subtitle, current_plot()$labels$subtitle))
+})))
+ok("survival with Tukey chosen: the caption says Welch on the survival ratio",
+   grepl("Welch t-test on the log10 survival ratio; Benjamini-Hochberg", cap_sub$cap, fixed = TRUE) && !grepl("Tukey|emmeans", cap_sub$cap), cap_sub$cap)
+eval(bquote(drive(text3, MAP, list(error_type = "IQR"), .(grab))))
+ok("IQR: the caption calls the drawn centre a mean", grepl("centres show the mean", cap_sub$cap, ignore.case = TRUE) && !grepl("median", cap_sub$cap), cap_sub$cap)
+zero <- text3; zero$CFU[1] <- 0
+eval(bquote(drive(zero, MAP, list(lod_mode = "substitute", lod_value = 100, lod_rule = "half"), .(grab))))
+ok("LOD/2: the caption does not say the well sits at the LOD", grepl("set to half of it", cap_sub$cap), cap_sub$cap)
+
+# ===========================================================================
 cat("\n-- CFU-R1-06: 'All treatment pairs' with a strain that has one treatment --\n")
 # ===========================================================================
 part <- text3[text3$Sample == "A" | text3$Treatment == "none", ]

@@ -432,6 +432,25 @@ ok("the middle of the middle panel is 0.5", near(c(at$x, at$y), c(0.5, 0)))
 ok("one panel works as before", near(unlist(click_in_panels(click(200, 200, 100))), c(0.5, 0.5)))
 
 # ===========================================================================
+cat("\n-- CFU-R1-14: emmeans results carry an interval and n --\n")
+# ===========================================================================
+set.seed(9)
+one_way <- tibble(Sample = "S", Time = 0, Treatment = rep(c("a", "b", "c"), c(4, 3, 5)), Replicate = 1:12, CFU = 10^(rep(c(8, 7, 5), c(4, 3, 5)) + rnorm(12, 0, .15)))
+ow <- prep(one_way)
+tk <- run_contrast(ow, "concentration_all", "BH", "a", "global", "tukey")
+ref <- TukeyHSD(aov(log10_cfu ~ concentration_label, ow))$concentration_label     # b-a, c-a, c-b
+ok("Tukey intervals and p values equal base R's TukeyHSD", near(tk$estimate, -unname(ref[, "diff"]), 1e-8) &&
+     near(tk$conf.low, -unname(ref[, "upr"]), 1e-4) && near(tk$conf.high, -unname(ref[, "lwr"]), 1e-4) && near(tk$p.value, unname(ref[, "p adj"]), 1e-4))
+ok("each side's n is there", identical(tk$n_a, c(4L, 4L, 3L)) && identical(tk$n_b, c(3L, 5L, 5L)))
+ok("the fold-change interval is the same one back-transformed", near(tk$fold_change_low / 10^tk$conf.low, rep(1, 3)) && all(grepl("simultaneous", tk$interval)))
+plain <- run_contrast(ow, "concentration_all", "BH", "a", "global", "none")
+fit <- lm(log10_cfu ~ concentration_label, ow); s <- sigma(fit)
+ok("unadjusted intervals equal the pooled-variance formula",
+   near(plain$conf.high - plain$estimate, qt(.975, 9) * s * sqrt(1 / c(4, 4, 3) + 1 / c(3, 5, 5)), 1e-8) && all(grepl("one comparison at a time", plain$interval)))
+dn <- run_contrast(ow, "concentration_vs_control", "BH", "a", "global", "dunnettx")
+ok("Dunnett intervals agree with their own p values", all((dn$conf.low > 0 | dn$conf.high < 0) == (dn$p.value < 0.05)) && all(dn$n_b == 4L))
+
+# ===========================================================================
 cat("\n-- CFU-R1-15: an empty selection says what to do --\n")
 # ===========================================================================
 drive(grid3, MAP, list(), {
@@ -455,6 +474,24 @@ if (requireNamespace("officer", quietly = TRUE)) drive(grid3, MAP, list(), {
   xml <- paste(readLines(file.path(ex, "ppt/slides/slide1.xml"), warn = FALSE), collapse = "")
   ok("the slide XML says so", grepl('<a:off x="822960" y="1234440"/><a:ext cx="7498080" cy="4389120"/>', gsub("\\s*(<a:(ext|off))", "\\1", xml), fixed = TRUE))
 })
+
+# ===========================================================================
+cat("\n-- CFU-R1-20: Dunn's test --\n")
+# ===========================================================================
+# Reference values: rstatix 1.1.0, dunn_test(v ~ g, p.adjust.method = "none").
+dunn <- tibble(g = rep(c("ctl", "low", "mid", "high"), c(4, 3, 4, 3)), v = c(8, 7.9, 8.1, 8, 7.2, 7.4, 7.2, 6.1, 6.3, 6, 6.2, 4, 4.5, 4))
+dd <- prep(tibble(Sample = "S", Time = 0, Treatment = dunn$g, Replicate = 1:14, CFU = 10^dunn$v))
+dt <- run_groupwise_t_tests(dd, "concentration_all", "none", "global", "ctl", "dunn")
+ref <- list("ctl - low" = c(1.099074429586, 0.271735602257), "ctl - mid" = c(2.374272128799, 0.0175835858811), "ctl - high" = c(3.297223288758, 0.000976458387675),
+            "low - mid" = c(1.099074429586, 0.271735602257), "low - high" = c(2.056179979038, 0.0397651713453), "mid - high" = c(1.099074429586, 0.271735602257))
+ok("z and p equal rstatix's, ties included", setequal(dt$contrast, names(ref)) &&
+     near(dt$statistic, vapply(ref[dt$contrast], `[`, 0, 1), 1e-9) && near(dt$p.value, vapply(ref[dt$contrast], `[`, 0, 2), 1e-9))
+vs <- run_groupwise_t_tests(dd, "concentration_vs_control", "holm", "global", "ctl", "dunn")
+ok("against the control the ranks are still pooled over every group", near(sort(vs$p.value), sort(c(0.271735602257, 0.0175835858811, 0.000976458387675)), 1e-9) &&
+     near(vs$q.value, p.adjust(vs$p.value, "holm")))
+ok("the omnibus beside it is Kruskal-Wallis", near(run_anova(dd, "dunn")$statistic, signif(unname(kruskal.test(v ~ g, dunn)$statistic), 4)))
+eval(bquote(drive(text3, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), .(grab))))
+ok("and the caption names it", grepl("Dunn's test on log10(CFU); Benjamini-Hochberg", cap_sub$cap, fixed = TRUE), cap_sub$cap)
 
 # ===========================================================================
 cat("\n-- CFU-R1-22, 23, 24: counts below the LOD, tick labels, alt text --\n")

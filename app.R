@@ -507,6 +507,7 @@ effective_statistics <- function(stats, stats_method = "welch") {
   method <- if (grepl("emmeans", test, fixed = TRUE)) {
     switch(emm, "tukey" = "emmeans_tukey", "dunnettx" = "emmeans_dunnett", "emmeans")
   } else if (grepl("^Wilcoxon", test)) "wilcoxon"
+    else if (grepl("^Dunn", test)) "dunn"
     else if (grepl("^Student", test)) "student"
     else "welch"
   list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
@@ -533,6 +534,7 @@ stats_caption <- function(stats_method, p_adjust) {
     "welch" = "Welch t-test on log10(CFU)",
     "student" = "Student t-test on log10(CFU)",
     "wilcoxon" = "Wilcoxon rank-sum test on log10(CFU)",
+    "dunn" = "Dunn's test on log10(CFU)",
     "emmeans" = "linear model + emmeans on log10(CFU)",
     "emmeans_tukey" = "linear model + emmeans on log10(CFU), Tukey HSD post-hoc",
     "emmeans_dunnett" = "linear model + emmeans on log10(CFU), Dunnett post-hoc versus the control",
@@ -1948,6 +1950,7 @@ pairwise_family_note <- function(stats_method) {
     "emmeans_dunnett" = "The Statistics tab reports Dunnett contrasts against the control from THIS model: a protected post-hoc family.",
     "emmeans" = "The Statistics tab reports unadjusted emmeans contrasts from THIS model, corrected by the app's own multiple-comparison setting.",
     "wilcoxon" = "The Statistics tab reports pairwise Wilcoxon rank-sum tests, corrected across that family. They are the nonparametric partner of this omnibus test, not a Dunn post-hoc.",
+    "dunn" = "The Statistics tab reports Dunn's test, the rank-based post-hoc of a Kruskal-Wallis test. Its ranks are pooled within each panel, while the omnibus above ranks every group in the figure together, so the two do not share one ranking unless there is a single panel.",
     "The Statistics tab is an INDEPENDENT family of two-sample t-tests, not a post-hoc of this table. Its correction is applied across that family alone, and a non-significant omnibus does not gate it."
   )
 }
@@ -1963,7 +1966,7 @@ run_anova <- function(dat, stats_method = "welch") {
   # CPS-7: a rank-based pairwise family gets a rank-based omnibus. An F test
   # printed above a table of Wilcoxon tests describes a different procedure from
   # the one that produced the stars.
-  if (identical(stats_method, "wilcoxon")) {
+  if (isTRUE(stats_method %in% c("wilcoxon", "dunn"))) {
     terms <- c("sample", "concentration_label", "time_min")
     usable <- terms[vapply(terms, function(z) n_distinct(dat[[z]]) > 1, logical(1))]
     if (length(usable) == 0) return(tibble())
@@ -2098,8 +2101,13 @@ matched_pairs <- function(dat, group_col, level_a, level_b) {
 
 run_two_group_test <- function(dat, group_col, level_a, level_b, var_equal,
                                test_family = "t", paired = FALSE) {
-  a <- dat %>% filter(.data[[group_col]] == level_a) %>% pull(log10_cfu)
-  b <- dat %>% filter(.data[[group_col]] == level_b) %>% pull(log10_cfu)
+  # Plain indexing: this runs once per pair, and a dplyr filter each time was
+  # most of the cost of a large table.
+  group <- as.character(dat[[group_col]])
+  a <- dat$log10_cfu[which(group == level_a)]
+  b <- dat$log10_cfu[which(group == level_b)]
+
+  if (identical(test_family, "dunn")) return(run_dunn_test(dat, group_col, level_a, level_b))
 
   if (isTRUE(paired)) {
     mp <- matched_pairs(dat, group_col, level_a, level_b)
@@ -2207,15 +2215,53 @@ run_two_group_test <- function(dat, group_col, level_a, level_b, var_equal,
   )
 }
 
+# Dunn's test (Dunn 1964, Technometrics 6:241), the rank-based partner of a
+# Kruskal-Wallis omnibus. Ranks are taken over ALL groups of one panel together
+# and the variance is corrected for ties:
+#   z = (mean rank a - mean rank b) /
+#       sqrt((N(N+1)/12 - sum(t^3 - t)/(12(N-1))) (1/n_a + 1/n_b))
+# `pooled` is that panel. p is two-sided and unadjusted; the correction is the
+# app's own, as for the other tests.
+run_dunn_test <- function(pooled, group_col, level_a, level_b) {
+  v <- pooled$log10_cfu; g <- as.character(pooled[[group_col]])
+  keep <- is.finite(v) & !is.na(g); v <- v[keep]; g <- g[keep]
+  a <- v[g == level_a]; b <- v[g == level_b]
+  if (length(a) < 2 || length(b) < 2) {
+    return(empty_two_group_result(a, b, "Each group needs at least two replicates for a test."))
+  }
+  rk <- rank(v); N <- length(v); ties <- as.numeric(table(v))
+  s2 <- (N * (N + 1) / 12 - sum(ties^3 - ties) / (12 * (N - 1))) * (1 / length(a) + 1 / length(b))
+  if (!is.finite(s2) || s2 <= 0) return(empty_two_group_result(a, b, "Every value is the same, so no rank test is defined."))
+  z <- (mean(rk[g == level_a]) - mean(rk[g == level_b])) / sqrt(s2)
+  k <- length(unique(g))
+  tibble(
+    n_a = length(a), n_b = length(b),
+    p.value = 2 * stats::pnorm(-abs(z)), statistic = z, parameter = NA_real_,
+    paired = FALSE, n_matched = NA_integer_, d_z = NA_real_,
+    # The difference of the drawn means; a rank test defines no interval for it.
+    estimate = mean(a) - mean(b), conf.low = NA_real_, conf.high = NA_real_,
+    hedges_g = hedges_g(a, b), stderr = NA_real_,
+    message = paste0("Ranks pooled over the ", k, " groups of this panel; normal approximation.")
+  )
+}
+
+# The labels of one test's row, added as mutate() would add them but without its
+# cost, which with one call per pair was most of the time on a large table.
+label_test <- function(res, ...) {
+  labels <- list(...)
+  for (nm in names(labels)) res[[nm]] <- labels[[nm]]
+  res
+}
+
 run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, control_concentration, ttest_type,
                                   paired = FALSE) {
   var_equal <- identical(ttest_type, "student")
-  test_family <- if (identical(ttest_type, "wilcoxon")) "wilcoxon" else "t"
+  test_family <- if (isTRUE(ttest_type %in% c("wilcoxon", "dunn"))) ttest_type else "t"
   # Pairing is a t-test concept here; matched-pair ranks would be a signed rank
   # test, a different procedure, so the rank option stays unpaired.
   # NOTE the distinct name: `paired` is also a column in the result, and inside
   # mutate() the data mask would shadow the argument.
-  use_paired <- isTRUE(paired) && !identical(test_family, "wilcoxon")
+  use_paired <- isTRUE(paired) && identical(test_family, "t")
 
   # CPS-1: one value per biological replicate BEFORE anything is compared.
   # A survival frame is already at that unit and passes through untouched.
@@ -2232,12 +2278,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     sample_pairs <- utils::combn(levels(droplevels(dat$sample)), 2, simplify = FALSE)
     strata <- dat %>% distinct(concentration_label, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(concentration_label == strata$concentration_label[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$concentration_label == strata$concentration_label[i] & dat$time_min == strata$time_min[i]), ]
       bind_rows(lapply(seq_along(sample_pairs), function(k) {
         pair <- sample_pairs[[k]]
         res <- run_two_group_test(sub, "sample", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Sample/vector within treatment and time",
             contrast = paste(pair[1], "-", pair[2]),
             sample = NA_character_,
@@ -2255,12 +2300,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     time_pairs <- utils::combn(levels(droplevels(dat$time_min)), 2, simplify = FALSE)
     strata <- dat %>% distinct(sample, concentration_label)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], concentration_label == strata$concentration_label[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$concentration_label == strata$concentration_label[i]), ]
       bind_rows(lapply(seq_along(time_pairs), function(k) {
         pair <- time_pairs[[k]]
         res <- run_two_group_test(sub, "time_min", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Timepoints within sample/vector and treatment",
             contrast = paste(pair[1], "-", pair[2]),
             sample = as.character(strata$sample[i]),
@@ -2280,12 +2324,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     }
     strata <- dat %>% distinct(sample, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$time_min == strata$time_min[i]), ]
       test_levels <- setdiff(levels(droplevels(sub$concentration_label)), control_concentration)
       bind_rows(lapply(test_levels, function(lvl) {
         res <- run_two_group_test(sub, "concentration_label", lvl, control_concentration, var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Treatment versus control within sample/vector and time",
             contrast = paste(lvl, "-", control_concentration),
             sample = as.character(strata$sample[i]),
@@ -2302,7 +2345,7 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     if (n_distinct(dat$concentration_label) < 2) return(tibble(message = "Treatment comparison requires at least two treatment groups."))
     strata <- dat %>% distinct(sample, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$time_min == strata$time_min[i]), ]
       levs <- levels(droplevels(sub$concentration_label))
       # A strain plated with one treatment has no pair to test; the others do.
       if (length(levs) < 2) return(NULL)
@@ -2310,8 +2353,7 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
       bind_rows(lapply(seq_along(pairs), function(k) {
         pair <- pairs[[k]]
         res <- run_two_group_test(sub, "concentration_label", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "All treatment pairs within sample/vector and time",
             contrast = paste(pair[1], "-", pair[2]),
             sample = as.character(strata$sample[i]),
@@ -2334,6 +2376,7 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
   adjust_stats(out, p_adjust, adjustment_scope) %>%
     mutate(
       test = if (identical(test_family, "wilcoxon")) "Wilcoxon rank-sum on log10(CFU)"
+             else if (identical(test_family, "dunn")) "Dunn's test on log10(CFU)"
              else if (use_paired) "Paired t-test on log10(CFU), matched by replicate"
              else if (var_equal) "Student t-test on log10(CFU)"
              else "Welch t-test on log10(CFU)",
@@ -2540,8 +2583,9 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   used_by_vars <- by_candidates[vapply(by_candidates,
                                        function(z) n_distinct(dat[[z]]) > 1, logical(1))]
 
+  con <- NULL
   result <- tryCatch({
-    if (comparison == "sample") {
+    con <- if (comparison == "sample") {
       by_vars <- c("concentration_label", "time_min")
       by_vars <- by_vars[vapply(by_vars, function(z) n_distinct(dat[[z]]) > 1, logical(1))]
       spec <- if (length(by_vars) > 0) {
@@ -2584,6 +2628,7 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
       }
       pairs(emmeans(fit, spec), adjust = emm_adjust)
     }
+    con
   }, error = function(e) {
     tibble(message = conditionMessage(e))
   })
@@ -2606,6 +2651,24 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   out$pair_rank <- if (identical(comparison, "concentration_vs_control")) 1L else idx
   out$contrast <- ifelse(is.na(idx), as.character(out$contrast),
                          paste(out$numerator, "-", out$denominator))
+
+  # The interval of the same contrasts under the same adjustment, in the same
+  # row order, and the replicates behind each side. Hedges' g is left out: these
+  # contrasts share one residual variance, which is not its denominator.
+  ci <- tryCatch(as.data.frame(stats::confint(con, level = 0.95, adjust = emm_adjust)), error = function(e) NULL)
+  lims <- if (is.null(ci) || nrow(ci) != nrow(out)) NULL else
+    ci[intersect(c("lower.CL", "asymp.LCL", "upper.CL", "asymp.UCL"), names(ci))]
+  has_ci <- !is.null(lims) && ncol(lims) == 2
+  out$conf.low <- if (has_ci) as.numeric(lims[[1]]) else NA_real_
+  out$conf.high <- if (has_ci) as.numeric(lims[[2]]) else NA_real_
+  count_side <- function(level) vapply(seq_len(nrow(out)), function(i) {
+    if (is.na(level[i])) return(NA_integer_)
+    hit <- as.character(dat[[main_var]]) == level[i]
+    for (v in intersect(used_by_vars, names(out))) hit <- hit & as.character(dat[[v]]) == as.character(out[[v]][i])
+    sum(hit, na.rm = TRUE)
+  }, integer(1))
+  out$n_a <- count_side(out$numerator)
+  out$n_b <- count_side(out$denominator)
 
   # The `by` variables ARE the panels: one comparison family per combination.
   panel_vars <- intersect(used_by_vars, names(out))
@@ -2638,7 +2701,13 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
       emmeans_adjust = emm_adjust,
       estimate_log10_difference = estimate,
       fold_change = 10^estimate,
-      message = if (is.na(dunnett_note)) NA_character_ else dunnett_note
+      message = if (is.na(dunnett_note)) NA_character_ else dunnett_note,
+      fold_change_low = 10^conf.low,
+      fold_change_high = 10^conf.high,
+      # A Tukey or Dunnett interval covers its whole panel at once; the plain
+      # emmeans interval, like the t-test ones, covers one comparison.
+      interval = if (emm_adjusted) "95% CI, simultaneous within each panel" else "95% CI, one comparison at a time",
+      hedges_g = NA_real_
     )
 }
 
@@ -3603,7 +3672,9 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       ran_adjust <- stats_run$p_adjust %||% input$p_adjust
       # A paired between-construct test rests on a claim the data cannot prove,
       # so the figure has to state that the claim was made.
+      # The rank tests ignore the claim and stay unpaired.
       if (is_survival && isTRUE(input$surv_match_replicates) &&
+          !isTRUE(ran_method %in% c("wilcoxon", "dunn")) &&
           !identical(resolved_cmp, "survival_vs_zero")) {
         caption_parts <- c(caption_parts,
           "replicates treated as matched across groups, so the comparison is paired")
@@ -4838,6 +4909,7 @@ ui <- fluidPage(
         "Welch t-test on log10(CFU)" = "welch",
         "Student t-test on log10(CFU)" = "student",
         "Wilcoxon rank-sum on log10(CFU)" = "wilcoxon",
+        "Dunn's test (ranks, after Kruskal-Wallis)" = "dunn",
         "Linear model + emmeans (app-side correction)" = "emmeans",
         "Linear model + emmeans, Tukey HSD post-hoc" = "emmeans_tukey",
         "Linear model + emmeans, Dunnett vs control" = "emmeans_dunnett"
@@ -4847,7 +4919,7 @@ ui <- fluidPage(
         helpText("Linear-model tests are not available on a survival readout: survival vs no change is a one-sample t-test and the other comparisons run as Welch t-tests. The caption and the Statistics tab name the test that ran.")
       ),
       helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
-      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row."),
+      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row. Dunn's test pools the ranks of every group in a panel, so with three or more groups it can."),
       selectInput("p_adjust", "Multiple-comparison correction", choices = c("BH", "holm", "bonferroni", "none"), selected = "BH"),
       selectInput("p_adjust_scope", "Correction scope", choices = c(
         "Across current table" = "global",

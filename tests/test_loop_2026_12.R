@@ -740,5 +740,22 @@ cpu <- function(expr) sum(system.time(expr)[1:2])
 slow <- cpu(cell_by_cell(many)); fast <- min(replicate(3, cpu(decimal_mark_evidence(many))))
 ok("20,000 different counts take at most a fifth of the time", fast < slow / 5, c(slow, fast))
 
+# ===========================================================================
+cat("\n-- CFU-V2-04: what is said when Dunn's test did not run, and of Wilcoxon --\n")
+# ===========================================================================
+tied <- run_groupwise_t_tests(two_groups(c(7, 7, 7.3, 6, 6.3, 6.5)), "concentration_vs_control", "none", "global", "ctl", "wilcoxon")
+ok("with ties Wilcoxon's p is an approximation, so the refusal does not call it exact without saying so",
+   grepl("normal approximation", tied$message) && !grepl("exact for two groups", DUNN_NEEDS_THREE) && grepl("unless values are tied", DUNN_NEEDS_THREE), DUNN_NEEDS_THREE)
+dunn_note <- NULL
+note_grab <- quote({
+  ex <- tempfile(); dir.create(ex); utils::unzip(output$download_all, exdir = ex)
+  dunn_note <<- list(csv = unique(read.csv(file.path(ex, "anova.csv"))$pairwise_family), tab = output$omnibus_relationship$html)
+})
+eval(bquote(drive(pair_only, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), .(note_grab))))
+ok("only two-group panels: anova.csv and the ANOVA tab say no test was reported, and why",
+   length(dunn_note$csv) == 1 && all(grepl("reports no test: Dunn's test needs three or more groups in a panel", unlist(dunn_note))) && !any(grepl("reports Dunn's test", unlist(dunn_note))), unlist(dunn_note))
+eval(bquote(drive(uneven_panels, MAP, list(stats_method = "dunn", comparison = "concentration_vs_control"), .(note_grab))))
+ok("one panel with three groups is enough for them to describe Dunn's test", all(grepl("reports Dunn's test, the rank-based post-hoc", unlist(dunn_note))), unlist(dunn_note))
+
 cat(sprintf("\n%s\n", if (fails == 0) "ALL LOOP 2026-12 TESTS PASSED" else sprintf("%d LOOP 2026-12 TEST(S) FAILED", fails)))
 if (fails > 0) quit(status = 1)

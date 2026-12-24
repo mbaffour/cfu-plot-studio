@@ -499,7 +499,7 @@ emmeans_adjust_for <- function(m) {
 # n = 3 at p = 0.0495, where the exact p is 0.1.
 DUNN_NEEDS_THREE <- paste(
   "Dunn's test compares groups after a Kruskal-Wallis test, so it needs three or more groups in the panel;",
-  "this one has fewer. Use the Wilcoxon rank-sum test, which is exact for two groups.")
+  "this one has fewer. Use the Wilcoxon rank-sum test, whose p is exact at small n unless values are tied.")
 
 # What the statistics table in front of the figure actually is, read off the
 # table: the caption, the default subtitle and the notes name this, not the menu
@@ -2016,7 +2016,13 @@ model_formula <- function(dat) {
 # a set of two-sample t-tests is a legitimate standalone procedure, but a reader
 # who sees an ANOVA next to a star-annotated figure will assume protected
 # post-hoc testing unless told otherwise. So the table says which it is.
-pairwise_family_note <- function(stats_method) {
+# `stats_run` is effective_statistics(): Dunn's test leaves a panel of two groups
+# untested, and when every panel is one there is no Dunn's test to describe.
+pairwise_family_note <- function(stats_method, stats_run = NULL) {
+  if (identical(stats_method, "dunn") && identical(stats_run$ran, FALSE)) {
+    return(paste0("The Statistics tab reports no test: ", stats_run$note %||% "Dunn's test could not be run on these groups",
+                  ". Each row there says why."))
+  }
   switch(
     stats_method %||% "welch",
     "emmeans_tukey" = "The Statistics tab reports Tukey HSD contrasts from THIS model: a protected post-hoc family.",
@@ -6828,7 +6834,7 @@ server <- function(input, output, session) {
 
   current_anova <- reactive({
     out <- run_anova(plot_data(), input$stats_method)
-    if ("pairwise_family" %in% names(out)) out$pairwise_family <- pairwise_family_note(pairwise_method())
+    if ("pairwise_family" %in% names(out)) out$pairwise_family <- pairwise_family_note(pairwise_method(), stats_run())
     out
   })
 
@@ -7169,7 +7175,7 @@ server <- function(input, output, session) {
   output$omnibus_relationship <- renderUI({
     tagList(
       tags$strong("How this table relates to the Statistics tab: "),
-      pairwise_family_note(pairwise_method()),
+      pairwise_family_note(pairwise_method(), stats_run()),
       tags$br(),
       sprintf("Unit of replication: %s.", replication_unit_label(plot_data()))
     )

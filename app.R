@@ -1564,7 +1564,15 @@ sample_header_base <- function(h) {
 
 # Step 2: one row per column -- is it empty, is it numbers, what its header says,
 # and whether it holds plates that could not be counted, which no id column does.
+# ND in a column that is otherwise numbers does not show that: an isolate or a passage
+# can be "not determined" too.
 classify_table_columns <- function(df) {
+  has_uncounted <- function(x) {
+    gaps <- uncounted_cells(x)
+    if (!any(gaps)) return(FALSE)
+    nd <- grepl("^(?:n[./]?d\\.?|not (?:determined|done))$", trimws(x), ignore.case = TRUE, perl = TRUE)
+    any(gaps & !nd) || !column_is_numeric_like(x)
+  }
   nm <- names(df)
   nm[is.na(nm)] <- ""
   out <- data.frame(
@@ -1573,7 +1581,7 @@ classify_table_columns <- function(df) {
     empty = vapply(df, column_is_empty, logical(1), USE.NAMES = FALSE),
     numeric = vapply(df, column_is_numeric_like, logical(1), USE.NAMES = FALSE),
     role = vapply(nm, header_role, character(1), USE.NAMES = FALSE),
-    uncounted = vapply(df, function(x) any(uncounted_cells(x)), logical(1), USE.NAMES = FALSE),
+    uncounted = vapply(df, has_uncounted, logical(1), USE.NAMES = FALSE),
     stringsAsFactors = FALSE
   )
   # In a wide table a strain that overgrew is a column of mostly TNTC: still a sample,

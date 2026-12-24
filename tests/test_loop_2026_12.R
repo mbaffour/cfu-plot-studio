@@ -818,6 +818,24 @@ drive(tmp_file(sheets[[1]]), list(col_sample = "Sample", col_conc = "__none__", 
 })
 
 # ===========================================================================
+cat("\n-- CFU-V3-04: numbered isolates or passages with one ND are not a sample --\n")
+# ===========================================================================
+# The app cannot tell which column is what, so it asks: the CFU column is left to choose.
+numbered <- list(
+  list(c("Isolate,Time,Value", "1,0,1.5E+08", "2,0,1.6E8", "ND,0,1.4E8", "1,60,1.5E+07", "2,60,1.6E7", "ND,60,1.4E7"), c("", "")),
+  list(c("Time,Passage,Value", "0,1,1.5E+08", "0,2,1.6E8", "0,ND,1.4E8", "60,1,1.5E+07", "60,2,1.6E7", "60,ND,1.4E7"), c("", "")),
+  list(c("Isolate,Treatment,Value", "1,PBS,1.5E+08", "2,PBS,1.6E8", "ND,PBS,1.4E8", "1,phage,1.5E+07", "2,phage,1.6E7", "ND,phage,1.4E7"), c("Treatment", "")))
+for (k in numbered) {
+  imp <- import_cfu_file(tmp_file(k[[1]]), "l.csv")
+  got <- c(imp$info$layout, imp$roles$sample, imp$roles$cfu)
+  ok(paste0(k[[1]][1], ": the app asks for the CFU column, as in 0.4.1"), identical(got, c("long", k[[2]])), got)
+}
+got <- as_read(c("Strain,Time,Value", "1,0,1.5E+08", "2,0,1.6E+08", "ND,0,1.4E+08", "1,60,1.5E+07", "2,60,1.6E+07", "ND,60,1.4E+07"))
+ok("under the header Strain they are the sample names, as in 0.4.1", same_rows(got, c("1||0|150000000", "2||0|160000000", "ND||0|140000000", "1||60|15000000", "2||60|16000000", "ND||60|14000000")), got)
+got <- as_read(c("Time (min),Vector,KO", "0,12,1.5E+08", "0,ND,2.5E+08", "60,ND,1.5E+07", "60,ND,2.5E+07"))
+ok("a column that is mostly ND is still a sample", same_rows(got, c("Vector||0|12", "Vector||0|-", "Vector||60|-", "Vector||60|-", "KO||0|150000000", "KO||0|250000000", "KO||60|15000000", "KO||60|25000000")), got)
+
+# ===========================================================================
 cat("\n-- CFU-V2-02: the n row has its own space when there is no treatment column --\n")
 # ===========================================================================
 # Read off the exported SVG: the baseline of the n row, and the top of whatever text

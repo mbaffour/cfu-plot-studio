@@ -49,6 +49,9 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   (`Vector`, `Strain`) that held 12, 14, 15 and `TNTC` was taken for the sample names, so KO's four counts were
   drawn under "12", "14", "15" and "TNTC"; it is now the sample Vector with counts 12, 14 and 15. A column of repeated
   small counts and a `TNTC` was taken for a replicate or time column and the file asked for its roles; it is now a sample.
+  This does not hold for `ND`, which can also be an isolate or passage that was not determined: a column of small whole
+  numbers with a few `ND` is read as in 0.4.1. `Isolate, Time, Value` with isolates 1, 2 and ND asks for its columns, and
+  `Vector` with 12, 14, 15 and `ND` is still taken for the sample names; name that column `EV`, say.
   A table with only a time column and one mostly-`TNTC` column is read as one sample named by that column's header.
 - No p value, q value or estimate changes for a file that was read correctly.
 

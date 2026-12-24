@@ -587,6 +587,13 @@ ok("scientific notation is read, TNTC, blank and zero are dropped",
 if (have_old) {
   for (f in c(f_num, f_thousands, f_semi)) {
     new_raw <- import_cfu_file(f)$data
+    if (identical(f, f_num)) {
+      # Since 0.4.2 a thousands-separated count beside "TNTC" is a number too;
+      # 0.4.0 and 0.4.1 dropped that plate. Everything else is as it was.
+      ok("numbers.csv    1,400,000 beside TNTC is read, not dropped",
+         identical(new_raw$CFU[2], "1400000") && 1400000 %in% prep_cfu_data(new_raw, full_map, "", "min", FALSE, TRUE)$cfu)
+      new_raw$CFU[2] <- "1,400,000"
+    }
     ok(sprintf("%-14s the table read is the one 0.4.0 read", basename(f)),
        identical(names(new_raw), names(old_raw(f))) &&
          identical(lapply(as.list(new_raw), unclass), lapply(as.list(old_raw(f)), unclass)))

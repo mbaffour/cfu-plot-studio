@@ -938,21 +938,140 @@ detect_csv_format <- function(path) {
   else "comma"
 }
 
+# The decimal mark is read off the cells, never assumed from the delimiter. The
+# delimiter used to settle it -- ";" meant decimal comma, "," and tab meant
+# decimal point -- and readr then deletes the other mark wherever it stands, so
+# 1.5E+08 in a semicolon file loaded as 1.5e9 and 1,5E+08 in a tab file likewise,
+# with no warning.
+#
+# What one cell says about the mark:
+#   "." or ","   settled: both marks present (the last is the decimal), a mark
+#                repeated in groups of three (it is a thousands separator, so
+#                the decimal is the other one), or one mark that cannot be a
+#                thousands separator (1.5, 0.125, 1234.567, 1.234E+08)
+#   "?."  "?,"   one mark followed by exactly three digits: 1.234 is either
+#                1234 or 1.234, and the cell alone cannot say which
+#   ""           a number with no mark
+#   NA           not a number
+decimal_mark_evidence <- function(x) {
+  x <- trimws(as.character(x))
+  x[is.na(x)] <- ""
+  m <- regmatches(x, regexec("^[+-]?([0-9.,]*)([eE][+-]?[0-9]+)?$", x))
+  vapply(m, function(z) {
+    if (length(z) == 0 || !grepl("[0-9]", z[2])) return(NA_character_)
+    body <- z[2]; has_exp <- nzchar(z[3])
+    dots <- lengths(regmatches(body, gregexpr(".", body, fixed = TRUE)))
+    commas <- lengths(regmatches(body, gregexpr(",", body, fixed = TRUE)))
+    if (dots + commas == 0) return("")
+    if (dots > 0 && commas > 0) {
+      last <- sub("^.*([.,])[0-9]*$", "\\1", body)
+      if ((last == "." && dots > 1) || (last == "," && commas > 1)) return(NA_character_)
+      return(last)
+    }
+    mark <- if (dots > 0) "." else ","
+    if (dots + commas > 1) {
+      return(if (grepl("^[0-9]{1,3}([.,][0-9]{3})+$", body)) setdiff(c(".", ","), mark) else NA_character_)
+    }
+    if (has_exp || !grepl("^[1-9][0-9]{0,2}[.,][0-9]{3}$", body)) mark else paste0("?", mark)
+  }, character(1))
+}
+
+# A number written with `mark` as the decimal, as R writes it: 1.234,5 -> 1234.5.
+canonical_number_text <- function(x, mark) {
+  x <- gsub(if (identical(mark, ",")) "." else ",", "", x, fixed = TRUE)
+  if (identical(mark, ",")) sub(",", ".", x, fixed = TRUE) else x
+}
+
+# One decimal mark per column of a table read as text. A column nothing settles
+# follows the rest of the file, and failing that the dialect's own default
+# (comma for a semicolon file, point otherwise). A column that uses both marks
+# as the decimal is refused: no reading of it is right for every cell.
+# `notes` are the sentences the import banner shows; a file of plain numbers or
+# decimal points gets none.
+plan_decimal_marks <- function(text, default = ".", dialect = "comma") {
+  ev <- lapply(text, decimal_mark_evidence)
+  filled <- vapply(text, function(x) sum(!is.na(x) & nzchar(trimws(x))), numeric(1))
+  numeric_like <- vapply(ev, function(e) sum(!is.na(e)), numeric(1)) >= 0.5 * filled & filled > 0
+  nm <- names(text)
+  marks <- rep(NA_character_, length(text))
+  example <- function(j, what) trimws(text[[j]][which(ev[[j]] == what)[1]])
+  for (j in which(numeric_like)) {
+    seen <- intersect(c(".", ","), ev[[j]])
+    if (length(seen) == 2) {
+      stop(structure(class = c("cfu_mixed_decimals", "error", "condition"), list(call = NULL, message = paste0(
+        "The column '", nm[j], "' mixes decimal points and decimal commas (for example '", example(j, "."),
+        "' and '", example(j, ","), "'), so its numbers cannot be read safely. Write them all one way and ",
+        "upload the file again."))))
+    }
+    if (length(seen) == 1) marks[j] <- seen
+  }
+  settled <- unique(marks[!is.na(marks)])
+  rest <- if (length(settled) == 1) settled else default
+  open <- numeric_like & is.na(marks)
+  marks[open] <- rest
+  marks[!numeric_like] <- rest
+
+  notes <- character(0)
+  pointed <- which(numeric_like & marks == "." & vapply(ev, function(e) any(e %in% c(".", "?.")), logical(1)))
+  comma <- which(numeric_like & marks == "," & vapply(ev, function(e) any(e %in% c(",", "?,")), logical(1)))
+  one <- function(j, mark) {
+    cell <- trimws(text[[j]][which(ev[[j]] %in% c(mark, paste0("?", mark)))[1]])
+    paste0("'", cell, "' in '", nm[j], "' is ", format(as.numeric(canonical_number_text(cell, mark)), digits = 7))
+  }
+  if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma[1], ","), ")."))
+  if (length(pointed) > 0 && (identical(default, ",") || length(comma) > 0)) {
+    notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed[1], "."), ")",
+                             if (identical(dialect, "semicolon")) ", although the file is semicolon-separated" else "", "."))
+  }
+  # 1.234 with nothing else in its column to settle it.
+  unsure <- which(open & vapply(ev, function(e) any(e %in% c("?.", "?,")), logical(1)))
+  for (j in unsure) {
+    grouped <- setdiff(c(".", ","), marks[j])
+    if (!any(ev[[j]] == paste0("?", grouped), na.rm = TRUE)) {
+      # 7.123 in a comma-separated file is an ordinary decimal: nothing to say.
+      if (identical(marks[j], default) && identical(default, ".")) next
+    }
+    cell <- trimws(text[[j]][which(ev[[j]] %in% c("?.", "?,"))[1]])
+    notes <- c(notes, paste0(
+      "Check the column '", nm[j], "': '", cell, "' can be read two ways and was read as ",
+      format(as.numeric(canonical_number_text(cell, marks[j])), big.mark = "", scientific = FALSE, digits = 15), "."))
+  }
+  list(marks = marks, numeric_like = numeric_like, base = rest, notes = notes)
+}
+
 read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "unique") {
   fmt <- if (identical(csv_format, "auto") || is.null(csv_format)) detect_csv_format(path) else csv_format
-  raw <- switch(
-    fmt,
-    # A semicolon-separated file is a decimal-comma file in practice: that is
-    # the whole reason the separator was changed.
-    "semicolon" = readr::read_delim(
-      path, delim = ";", show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair,
-      locale = readr::locale(decimal_mark = ",", grouping_mark = ".")
-    ),
-    "tab" = readr::read_delim(path, delim = "\t", show_col_types = FALSE, trim_ws = TRUE,
-                              skip = skip, name_repair = name_repair),
-    readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair)
-  )
+  delim <- switch(fmt, semicolon = ";", tab = "\t", ",")
+  dialect_mark <- if (identical(fmt, "semicolon")) "," else "."
+  mark_locale <- function(mark) readr::locale(decimal_mark = mark, grouping_mark = if (mark == ",") "." else ",")
+  read <- function(mark, ...) {
+    if (identical(delim, ",")) readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE, skip = skip,
+                                               name_repair = name_repair, locale = mark_locale(mark), ...)
+    else readr::read_delim(path, delim = delim, show_col_types = FALSE, trim_ws = TRUE, skip = skip,
+                           name_repair = name_repair, locale = mark_locale(mark), ...)
+  }
+  text <- suppressWarnings(suppressMessages(read(dialect_mark, col_types = readr::cols(.default = "c"))))
+  plan <- plan_decimal_marks(text, dialect_mark, fmt)
+  raw <- read(plan$base)
+  if (identical(dim(raw), dim(text))) {
+    for (j in seq_along(raw)) {
+      if (!plan$numeric_like[j]) next
+      if (!identical(plan$marks[j], plan$base)) {
+        raw[[j]] <- readr::parse_guess(text[[j]], locale = mark_locale(plan$marks[j]))
+      }
+      # A column of counts with "TNTC" in it stays text, and is turned into
+      # numbers later by as.numeric(), which knows only the decimal point. Write
+      # its numbers that way here, or 1,5E+08 is lost and 1.234 meaning 1234 is
+      # read as 1.234.
+      if (is.character(raw[[j]])) {
+        is_num <- !is.na(decimal_mark_evidence(raw[[j]])) & !is.na(raw[[j]])
+        raw[[j]][is_num] <- canonical_number_text(raw[[j]][is_num], plan$marks[j])
+      }
+    }
+  }
   attr(raw, "csv_format") <- fmt
+  attr(raw, "decimal_mark") <- unique(c(plan$marks[plan$numeric_like], if (!any(plan$numeric_like)) plan$base))
+  attr(raw, "number_notes") <- plan$notes
   raw
 }
 
@@ -974,9 +1093,8 @@ read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "uni
 #                          done -- the banner, the manifest, the bundle README
 #                          and recreate_figure.R all read that description.
 #
-# Cells are typed by readr or readxl exactly as before; nothing here re-parses
-# a number, so scientific notation, thousands separators, decimal commas and
-# "TNTC" behave as they always have.
+# Cells are typed by readr or readxl in read_cfu_csv() and read_cfu_file();
+# nothing after that re-parses a number.
 TABLE_LAYOUTS <- c(
   "Detect automatically" = "auto",
   "Long (one row per plate)" = "long",
@@ -1159,11 +1277,14 @@ read_cfu_file <- function(path, name = basename(path), csv_format = "auto", shee
     info$csv_format <- fmt
     info$skipped_lines <- count_title_lines(path, fmt)
     dat <- tryCatch(suppressWarnings(read_cfu_csv(path, fmt, skip = info$skipped_lines, name_repair = "minimal")),
-                    error = function(e) NULL)
+                    error = function(e) if (inherits(e, "cfu_mixed_decimals")) e else NULL)
+    if (inherits(dat, "cfu_mixed_decimals")) return(import_failure(conditionMessage(dat), info))
     if (is.null(dat)) {
       return(import_failure(paste0("'", name, "' could not be read as a delimited text table. ",
                                    "Check the CSV dialect, or save the sheet again as CSV."), info))
     }
+    info$decimal_mark <- attr(dat, "decimal_mark")
+    info$number_notes <- attr(dat, "number_notes")
   }
 
   nm <- names(dat)
@@ -1581,6 +1702,7 @@ import_sentences <- function(info, mapping = NULL) {
   if (isTRUE(info$skipped_lines > 0)) {
     out <- c(out, paste0("Skipped ", count_phrase(info$skipped_lines, "line"), " above the header row."))
   }
+  out <- c(out, info$number_notes)
   hand <- identical(info$layout_how, "set by hand")
   if (!is.null(info$reshape)) {
     out <- c(out, paste0(info$reshape$text, if (hand) " Table layout is set by hand; set it to Detect automatically to let the app choose."
@@ -1614,6 +1736,8 @@ import_record <- function(info, mapping = NULL) {
     file = info$file %||% NA_character_,
     file_type = if (identical(info$source_kind, "excel")) "Excel workbook" else "delimited text",
     csv_dialect = info$csv_format %||% NA_character_,
+    decimal_mark = if (is.null(info$decimal_mark)) NA_character_
+                   else paste(ifelse(info$decimal_mark == ",", "comma", "point"), collapse = " and "),
     sheet = info$sheet %||% NA_character_,
     lines_skipped_above_header = as.integer(info$skipped_lines %||% 0L),
     table_layout = table_layout_label(info$layout),
@@ -1633,6 +1757,7 @@ import_record_lines <- function(rec) {
     paste0("File type:      ", rec$file_type,
            if (!is.na(rec$csv_dialect)) paste0(" (", rec$csv_dialect, ")") else "",
            if (!is.na(rec$sheet)) paste0(", sheet '", rec$sheet, "'") else ""),
+    if (!is.na(rec$decimal_mark %||% NA)) paste0("Decimal mark:   ", rec$decimal_mark) else NULL,
     paste0("Lines skipped:  ", rec$lines_skipped_above_header, " above the header row"),
     paste0("Table layout:   ", rec$table_layout, " (", rec$table_layout_choice, ")"),
     if (!is.na(rec$reshape)) paste0("Reshaped:       ", rec$reshape) else NULL,

@@ -796,6 +796,12 @@ got <- as_read(c("Strain,Rep 1,Rep 2,Rep 3", "WT,1.5E+08,2.5E+08,TNTC", "KO,1.5E
 ok("a replicate column that is mostly TNTC is a replicate, not the treatment", same_rows(got, c("WT|||150000000", "WT|||250000000", "WT|||-", "KO|||1500000", "KO|||2500000", "KO|||-", "mut|||150000", "mut|||250000", "mut|||350000")), got)
 got <- as_read(c("Time (min),Vector,KO", "0,12,1.5E+08", "0,TNTC,2.5E+08", "60,15,1.5E+07", "60,TNTC,2.5E+07"))
 ok("a strain called Vector counted as 12, TNTC, 15, TNTC is a sample too", sum(grepl("^Vector", got)) == 4 && sum(grepl("^KO", got)) == 4 && "Vector||60|15" %in% got, got)
+got <- as_read(c("Time (min),Vector,KO", "0,12,1.5E+08", "0,14,2.5E+08", "60,15,1.5E+07", "60,TNTC,2.5E+07"))
+ok("also with one TNTC among small counts", same_rows(got, c("Vector||0|12", "Vector||0|14", "Vector||60|15", "Vector||60|-", "KO||0|150000000", "KO||0|250000000", "KO||60|15000000", "KO||60|25000000")), got)
+got <- as_read(c("Time (min),WT,KO", "0,1.5E+08,12", "0,2.5E+08,12", "0,3.5E+08,TNTC", "60,1.5E+07,30", "60,2.5E+07,30", "60,3.5E+07,TNTC"))
+ok("small counts that repeat, beside a TNTC, are a sample and not a replicate column", same_rows(got[grepl("^KO", got)], c("KO||0|12", "KO||0|12", "KO||0|-", "KO||60|30", "KO||60|30", "KO||60|-")) && length(got) == 12, got)
+got <- as_read(c("Strain,CFU 1,CFU 2,CFU 3", "WT,1.5E+08,2.5E+08,TNTC", "KO,1.5E+06,2.5E+06,TNTC"))
+ok("CFU 1, CFU 2 and a CFU 3 of only TNTC are three replicates", same_rows(got, c("WT|||150000000", "WT|||250000000", "WT|||-", "KO|||1500000", "KO|||2500000", "KO|||-")), got)
 got <- as_read(c("Time (min);WT;KO", "0;1,5E+08;2,5E+06", "0;2,5E+08;2.5E+06", "60;1,5E+07;TNTC", "60;2,5E+07;TNTC", "60;2,5E+07;TNTC"))
 ok("one that uses both decimal marks is refused, not drawn", length(got) == 1 && grepl("^refused: The column 'KO' mixes", got), got)
 # Tables that are long stay long, with the same columns in the same roles.

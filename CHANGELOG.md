@@ -44,7 +44,12 @@ figures of a file with one row per replicate are still byte-identical to 0.3.0.
   and three `TNTC` drew WT's four counts as two samples called "2.5E+06" and "TNTC" and left KO out; it now
   draws WT with those four counts and KO with one count, 2.5e6, and counts the three `TNTC` wells as not numbers.
   With the layout set to wide by hand KO became the treatment; that is right now too. A mostly-`TNTC` `Rep 3` had
-  become the treatment, or been left out when the headers were `CFU 1`, `CFU 2`, `CFU 3`.
+  become the treatment; under the headers `CFU 1`, `CFU 2`, `CFU 3` only `CFU 1` was read.
+- **Numbers change: small colony counts beside a single `TNTC` in a wide table.** A column named like a strain list
+  (`Vector`, `Strain`) that held 12, 14, 15 and `TNTC` was taken for the sample names, so KO's four counts were
+  drawn under "12", "14", "15" and "TNTC"; it is now the sample Vector with counts 12, 14 and 15. A column of repeated
+  small counts and a `TNTC` was taken for a replicate or time column and the file asked for its roles; it is now a sample.
+  A table with only a time column and one mostly-`TNTC` column is read as one sample named by that column's header.
 - No p value, q value or estimate changes for a file that was read correctly.
 
 ### Fixed

@@ -6,6 +6,117 @@ Entries marked **STATISTICS CHANGE** alter numbers this app has previously produ
 Figures and p-values from a version before such a change are not comparable with figures
 and p-values from a version after it.
 
+## 0.4.2 — unreleased
+
+Fixes from the December 2026 review; `LOOP-2026-12.md` lists every finding. The default
+figures of a file with one row per replicate are still byte-identical to 0.3.0.
+
+### Numbers that change
+
+- **STATISTICS CHANGE. Numbers change: bars, error bars and the Summary table** of a file with
+  several plates per biological replicate. The tests have used one value per biological
+  replicate since 0.2.0, but the figure and `summary.csv` still summarised plates, under a
+  caption quoting n in biological replicates. They now use the same values as the tests.
+  Example: three cultures with log10 means 7.00, 7.20 and 6.85, four plates each: SD 0.157 is now
+  0.176, SEM 0.045 is now 0.101, and the 95% CI half-width 0.100 is now 0.436. With 6, 1 and 1
+  plates per culture the bar moves too: means of 8, 6 and 6 were drawn at 7.50 and are now drawn at
+  6.67, the value the test uses. In `summary.csv` `n` is the number of cultures, the
+  `arithmetic_*` columns are taken over cultures, and `n_technical_measurements` is added. Points on the
+  figure are still every plate. A file with one labelled row per replicate does not change.
+- **Numbers change: rows with a blank biological replicate label.** The tests have left them
+  out since 0.2.0; the bar, its error bar, n and the Summary table now do too, also in a file that
+  otherwise has one row per replicate. Example: log10 values 8.0, 8.2 and 8.1 with labels and 6.0
+  without were drawn at 7.58 with n = 4 and are now drawn at 8.10 with n = 3. The row is still a
+  point, and the caption counts it.
+- **Numbers change: files whose decimal mark does not match their delimiter.** The decimal mark
+  was assumed from the delimiter and the other mark deleted, so `1.5E+08` in a semicolon file, and
+  `1,5E+08` in a tab file or quoted in a comma file, all loaded as 1.5e9, and `7.91e+07` as 7.91e9, with
+  no warning. They now load as written. The mark is read off the cells of each column; a count,
+  treatment or time column that mixes both is refused; the banner, the manifest and the bundle README name the mark.
+- **Numbers change: thousands separators and decimal commas in a count column that also holds text**
+  such as `TNTC`, whether text is the smaller or the larger part of the column. `1,400,000` beside a
+  `TNTC` was dropped as not a number and is now 1.4e6; `15.000` meaning 15000 in a decimal-comma file
+  was read as 15 and is now 15000, with a note in the banner. A column whose header does not name
+  counts is read the same way once it is chosen as the CFU column.
+- **Numbers change: wide tables in which a sample or replicate column is mostly, or only, `TNTC`** (also `TFTC`,
+  `TMTC`, `ND`, `too many`, `<30`, `>300`). The column was taken for the sample names, so the other samples' counts
+  were drawn under its cells; it is now read as the sample it is. Example: a sheet `Time, WT, KO` with KO = 2.5E+06
+  and three `TNTC` drew WT's four counts as two samples called "2.5E+06" and "TNTC" and left KO out; it now
+  draws WT with those four counts and KO with one count, 2.5e6, and counts the three `TNTC` wells as not numbers.
+  With the layout set to wide by hand KO became the treatment; that is right now too. A mostly-`TNTC` `Rep 3` had
+  become the treatment; under the headers `CFU 1`, `CFU 2`, `CFU 3` only `CFU 1` was read.
+- **Numbers change: small colony counts beside a single `TNTC` in a wide table.** A column named like a strain list
+  (`Vector`, `Strain`) that held 12, 14, 15 and `TNTC` was taken for the sample names, so KO's four counts were
+  drawn under "12", "14", "15" and "TNTC"; it is now the sample Vector with counts 12, 14 and 15. A column of repeated
+  small counts and a `TNTC` was taken for a replicate or time column and the file asked for its roles; it is now a sample.
+  This does not hold for `ND`, which can also be an isolate or passage that was not determined: a column of small whole
+  numbers with a few `ND` is read as in 0.4.1. `Isolate, Time, Value` with isolates 1, 2 and ND asks for its columns, and
+  `Vector` with 12, 14, 15 and `ND` is still taken for the sample names; name that column `EV`, say.
+  A table with only a time column and one mostly-`TNTC` column is read as one sample named by that column's header.
+- No p value, q value or estimate changes for a file that was read correctly.
+
+### Fixed
+
+- **Statistic labels** sit over their own bar in their own facet. In the faceted figure a
+  treatment-versus-control comparison printed every sample's label at one place, a timepoint
+  comparison opened a panel headed NA, `emmeans` stacked all sample pairs on top of each
+  other, and a comparison against numeric doses drew no label at all. A bar missing from a group no
+  longer shifts the survival labels off their neighbours. With *All treatment pairs* the caption says no pair is marked.
+- **The caption, the default subtitle, the ANOVA note and the manifest name the test that
+  ran.** They named the selected one: Tukey on a survival figure where Welch ran, Dunnett
+  where it does not apply, a Welch test with one sample, "BH-adjusted" with no correction.
+  The IQR caption no longer claims a median, the LOD/2 caption no longer says the well sits
+  at the LOD, a rank test on a survival figure is no longer called paired, and a paired one is no longer
+  called a Welch test.
+- **All treatment pairs** no longer replaces the figure with "n < m" when a strain has one treatment.
+- **A `Time (h)` column is labelled in h**, not min. The unit is read from the header until
+  you type one; the banner says which unit is in force. A preset or paper style saves a unit only if
+  you typed it, so the unit of one file does not label the next.
+- **Tukey HSD with *Each treatment vs control*** is reported as what `emmeans` runs there: Sidak's
+  correction. The caption, subtitle and `test` column said Tukey HSD. The p values are the same as
+  before (example: Sidak 0.0615; Tukey HSD over all pairs would be 0.0730). Choose Dunnett for
+  comparisons with a control, or *All treatment pairs* for Tukey HSD.
+- **The n row** has its own space in a figure with no treatment column. It was printed over the caption, and
+  off the page with the caption off. Figures with a treatment column are drawn as before.
+- **MG1655+ and MG1655-** (names that differ only in punctuation) have their own colour pickers.
+- **A preset** restores the survival baseline, readout, axis, replicate matching and y limits, and
+  the bundle's `plot_preset.json` carries the sample and timepoint colours.
+- **A JSON file that is not a preset** is refused in a sentence. It ended the session, and as
+  `paper_style.json` it stopped the app at every start.
+- **Filters keep the choice in force** when a unit is typed, the plot mode changes or the LOD rule
+  changes, and the y limits stay while the axis is the same. A new file still starts from everything.
+- **Colours**: the demo data's strains no longer take blue and vermillion from the first uploaded
+  file, and typing a time unit no longer fills the colour registry with half-typed
+  timepoints. The first strains of an upload after the demo therefore start at blue, not
+  bluish green. Colours in a saved preset or paper style still win.
+- **Place legend** puts the legend where the click was in a faceted figure.
+- **An empty selection** says "Choose at least one sample." instead of a blank page.
+- **PowerPoint** places the figure at its export size, centred; it was stretched to the slide.
+- Survival ticks at half-log steps read `0.316x` and `31.6%`, not seven digits.
+
+### Added
+
+- **Intervals for the `emmeans` methods**: `conf.low`, `conf.high`, the fold-change interval, `n_a`,
+  `n_b`, and `interval`, which says whether the interval is simultaneous (Tukey, Dunnett) or per comparison.
+  Also `numerator`, `denominator` and `pair_rank`; a numeric dose is written `50 - 0` in `contrast`.
+- **Dunn's test** as a statistical test, tie-corrected, checked against rstatix 1.1.0. Its omnibus is
+  Kruskal-Wallis. (Deferred in the September audit as CPS-7.) It needs three or more groups in a
+  panel. A panel with two is left untested with a sentence, because the normal approximation gives
+  p = 0.0495 for 3 versus 3 where the exact p is 0.1. The caption and each row name the approximation.
+- A banner and Figure QA note when positive counts lie below the limit of detection.
+- Alt text on the preview: the title and the legend text.
+
+### Changed
+
+- The preview is shown fitted to the page (**Show at actual size** switches), stays in view while
+  the settings are scrolled, and the sidebar is grouped into sections, the first two open. On a phone a
+  **Jump to figure** link leads the page. The introduction cards moved below the figure.
+- The menus say *Between timepoints* and *One sample, all timepoints*.
+- `svglite` is a required package in `run_app.R`; `car` and `systemfonts` are listed as optional.
+- Pairwise tests take about half the time on large tables, with identical results.
+- Reading a text file takes longer than in 0.4.1, because the decimal mark is worked out from every cell:
+  about 0.45 s for 20,000 rows, where 0.4.1 took 0.13 s.
+
 ## 0.4.1 — 2026-11-30
 
 Data loading that takes the sheet as it is kept. The app used to load only a long table

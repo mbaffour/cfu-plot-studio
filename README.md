@@ -1,6 +1,7 @@
 # CFU Plot Studio
 
-**Version 0.4.1.** Statistics from 0.1.x are *not* comparable with 0.2.0 and later — see
+**Version 0.4.2.** Statistics from 0.1.x are *not* comparable with 0.2.0 and later, and
+bars and error bars of files with several plates per replicate changed in 0.4.2 — see
 `CHANGELOG.md` and `AUDIT-2026-09.md` before re-using an older number.
 
 CFU Plot Studio is an R Shiny app for turning replicate-level colony forming unit data into publication-focused bar plots, summary tables, QC checks, and statistics.
@@ -16,7 +17,7 @@ The app is designed for microbiology lab workflows where data are usually collec
 - Plots CFU summaries as bar plots or point plots with SD, SEM, 95% CI, IQR, or min-max variation intervals.
 - Shows individual replicate points on top of bars.
 - Draws the figure preview at the exact export geometry, so the font sizes on screen are the font sizes in the exported file.
-- Runs statistics on `log10(CFU)` at the level of the **biological** replicate, reporting the confidence interval, fold-change interval, and Hedges' g alongside each p value.
+- Runs statistics on `log10(CFU)` at the level of the **biological** replicate, reporting the confidence interval and fold-change interval alongside each p value, and Hedges' g for the two-sample tests. Bars and error bars count the same replicates.
 - Reports advisory spread and normality diagnostics on the same units the tests use.
 - Censors counts at or below zero at a limit of detection, or excludes them, and records which.
 - Supports sample/vector comparisons, timepoint comparisons, treatment versus control, and all treatment-pair comparisons.
@@ -85,6 +86,7 @@ A wide table is reshaped to the long one before the column menus, which then sho
 reshaped columns (`Sample`, `Replicate`, `CFU`, and any leading column the table had)
 already assigned. A leading column is kept as the time when its header looks like time,
 otherwise as the treatment. Blank cells are plates that were not counted, never zeros.
+A column of `TNTC`, `ND` or `>300` with few or no numbers is still a sample (or a replicate).
 With time in a column and no treatment, choosing that column as the *Treatment* instead
 puts time on the x axis with the samples side by side.
 
@@ -127,8 +129,18 @@ as replicate-level statistics.
 Before version 0.2.0 every unpaired test counted every row, so three cultures plated
 four times each entered a t-test as `n = 12`. See `AUDIT-2026-09.md`.
 
-Decimal-comma files (`1,5E+08` with `;` separators) and tab-separated files are read
-too; the **CSV dialect** control sniffs the delimiter by default.
+Decimal-comma files (`1,5E+08`) and tab-separated files are read too. The **CSV dialect**
+control sniffs the delimiter by default. The decimal mark is read off the cells, column by
+column, whatever the delimiter: `1.5E+08` in a semicolon file and `1,5E+08` in a tab file are
+both 1.5e8, thousands separators (`1,234,567` or `1.234.567`) still work, and a count, treatment or time
+column that uses both marks as the decimal is refused. This holds however many cells of the count
+column read `TNTC`. The banner says when a decimal comma was read, and points out a column whose
+cells can be read two ways (`1.234`). A column of sample or treatment names with any text in it
+stays as written, also where a name looks like a number (`7.002`).
+
+The time unit is read from the time column's header (`Time (h)`, `Minutes`, `Time_days`). A
+header with no unit is labelled in min and the banner says so; a unit you type under **Time unit
+suffix** always wins. A preset or a paper style keeps a unit you typed, not one read from a header.
 
 ## Running The App
 
@@ -181,7 +193,9 @@ The launchers handle this for you. To install by hand:
 ```r
 install.packages(c(
   "shiny", "ggplot2", "dplyr", "readr", "tibble", "tidyr", "scales",
-  "emmeans", "broom", "DT", "colourpicker", "jsonlite"
+  "emmeans", "broom", "DT", "colourpicker", "jsonlite",
+  "zip",      # the Download everything archive
+  "svglite"   # SVG export
 ))
 ```
 
@@ -194,7 +208,9 @@ install.packages(c(
   "officer",    # PowerPoint export
   "rvg",        # editable vector art inside PowerPoint
   "gganimate",  # animated GIF export
-  "gifski"      # GIF encoding
+  "gifski",     # GIF encoding
+  "car",        # Type II sums of squares (without it the ANOVA is Type I, and says so)
+  "systemfonts" # named fonts (without it every font is drawn as the default sans)
 ))
 ```
 
@@ -205,8 +221,9 @@ numbers so the physical figure stays the same size. A readout under the size box
 always states the geometry both ways plus the resulting pixel dimensions, for example
 `3.50 x 2.76 in (89 x 70 mm) at 600 DPI = 2100 x 1656 px`.
 
-The on-screen preview is rendered at that exact geometry rather than stretched to fill
-the browser pane. Because the preview device resolution scales with it, an 8 pt tick
+The on-screen preview is rendered at that exact geometry and shown fitted to the page, so
+the whole figure is in view; **Show at actual size** shows it 1:1 and scrolls. It stays
+beside the settings while they are scrolled. Because the preview device resolution scales with it, an 8 pt tick
 label occupies the same fraction of the figure on screen as it will in the exported
 file — so a figure tuned against the preview does not need re-tuning after export.
 
@@ -228,13 +245,13 @@ defend or rebuild it:
 | `data_cleaned.csv` | Every row that survived import |
 | `data_plotted.csv` | The rows actually plotted — in survival mode the paired ratios, each with both source counts |
 | `summary.csv` | Exactly what the Summary tab shows |
-| `statistics.csv` | Every comparison with intervals, effect sizes and adjusted q values |
+| `statistics.csv` | Every comparison with its interval, n, effect size where one is defined, and adjusted q value |
 | `anova.csv` | The ANOVA table, naming its sum-of-squares type |
 | `assumption_diagnostics.csv` | Per-cell spread and normality checks on the tested units (advisory) |
 | `lod_wells.csv` | Present only when wells were censored: every affected well and what was done with it |
 | `qc_replicates.csv`, `figure_qa.csv` | Source checks, replicate structure, publication checklist |
 | `recreate_figure.R` | Standalone script that rebuilds the figure from embedded data |
-| `plot_preset.json` | Every setting, reloadable from the sidebar |
+| `plot_preset.json` | Every setting and the colours by name, reloadable from the sidebar (not per-bar colours or moved labels) |
 | `analysis_manifest.json` | What was loaded, what was filtered, how the figure was made |
 | `README.txt` | Contents, the figure geometry, the readout, and what could not be produced |
 
@@ -295,7 +312,8 @@ like one set.
   name. The colour is stored against the NAME, not the position: load another CSV and
   every name the app has seen keeps its colour, wherever it falls in the level order,
   and a new name takes the first default colour no other name is using. Samples default
-  to Okabe-Ito in order (blue, vermillion, bluish green, ...); timepoints to the two
+  to Okabe-Ito in order (blue, vermillion, bluish green, ...), and the demo data's strains
+  do not use any of them up; timepoints to the two
   blues the app has always used, then Okabe-Ito. Presets, the manifest and
   `recreate_figure.R` carry the colours as `sample_palette` / `time_palette` (name ->
   hex). Loading a preset merges them by name, keeping names the current CSV lacks, so
@@ -307,13 +325,14 @@ like one set.
   every export. *Custom…* takes any installed family by name. A family this machine does
   not have is drawn in the default sans; the app says so once, and Figure QA carries a
   **Font** row with the font requested and the font used. The manifest records both.
-- **Paper style.** In **Reproducibility**, **Save as paper style** writes today's
+- **Paper style.** Under **Paper style, presets and scripts**, **Save as paper style** writes today's
   settings and colours to `paper_style.json` beside `app.R` (or wherever the
   `CFU_PAPER_STYLE` environment variable points), and the app applies that file every
   time it starts; the line under the buttons names the file and when it was saved.
   A style is a style, so it leaves the settings that belong to one figure alone: the
   plot title, plot mode, y minimum, y maximum, survival baseline, survival readout and
-  the statistics shown. **Forget paper style** deletes the file after asking; nothing
+  the statistics shown. It never ticks replicate matching either, because that is a claim
+  about one experiment. **Forget paper style** deletes the file after asking; nothing
   else changes. The file has the shape of a plot preset, so it can also be loaded
   through **Load plot preset JSON**, which, as for any preset, applies everything.
 
@@ -382,10 +401,10 @@ The **Canvas** bar above the figure has three modes:
 
 **Reset placement** returns the legend and every label to its automatic position.
 Nudges are stored per label in axis units, so they survive re-rendering, filtering,
-resizing, preset save/load, and the reproducible-script export.
+resizing, and the reproducible-script export. A plot preset does not carry them.
 
 Title, subtitle, methods caption and both axis titles have alignment sliders under
-**Text placement** (0 left, 0.5 centred, 1 right).
+**Text and legend placement** (0 left, 0.5 centred, 1 right).
 
 ## Paired Survival
 
@@ -504,16 +523,32 @@ inside the export bundle. The choice does not survive only as a banner on screen
 ## Statistics
 
 The default statistics use Welch t-tests on `log10(CFU)` values. The app also supports
-Student t-tests, Wilcoxon rank-sum tests, and model-based marginal means through
+Student t-tests, Wilcoxon rank-sum tests, Dunn's test, and model-based marginal means through
 `emmeans`, with optional Tukey HSD or Dunnett-versus-control post-hoc procedures.
 
 **Every test runs on one value per biological replicate.** Technical repeats are
 collapsed first, on the log10 scale, and each result row names its
-`unit_of_replication` and the `n_a` / `n_b` it actually compared.
+`unit_of_replication` and the `n_a` / `n_b` it actually compared. Since 0.4.2 the bars,
+the error bars and the Summary table use the same values, so the difference you see is the
+difference that was tested. The points are still every plate, and the caption says how
+many measurements went into each replicate. A well with no biological replicate label is
+drawn as a point but is in no bar, error bar or test, and the caption counts those too.
+
+**The caption names the test that ran**, not the one selected. A survival figure with an
+`emmeans` method selected runs Welch t-tests, Dunnett chosen for anything but a comparison
+with the control falls back to unadjusted contrasts with the app's correction, Tukey HSD
+chosen for *Each treatment vs control* runs with Sidak's correction (Tukey covers all pairs, so
+`emmeans` replaces it), and one sample leaves nothing to compare; the caption, the default subtitle and the manifest say so.
+
+**Where the labels sit.** A treatment-versus-control label sits over its own bar. A
+timepoint label in the faceted figure sits over the later timepoint's bar. With *All
+treatment pairs* no pair is marked, and the caption says so.
 
 Each comparison reports the log10 difference with its confidence interval, the same
 interval back-transformed to a fold-change range, and Hedges' g (Cohen's d with the
-small-sample correction, which matters at n = 3).
+small-sample correction, which matters at n = 3). For the `emmeans` methods the interval
+comes from the same contrast under the same adjustment, the `interval` column says whether
+it covers one comparison or the whole panel at once, and Hedges' g is left empty.
 
 The rank test is offered because `log10(CFU)` normality is an assumption, not a fact —
 but note that with three versus three replicates the smallest attainable two-sided p is
@@ -544,8 +579,16 @@ leaving the layout to imply it:
   themselves, so the app's own correction setting is disabled and the table records
   `p_adjust_method = none` rather than correcting twice.
 - **Wilcoxon** — the omnibus becomes a Kruskal-Wallis rank-sum test, so the two tables
-  describe the same kind of procedure. (Dunn's post-hoc is not implemented; the pairwise
-  family remains Wilcoxon tests with the chosen correction.)
+  describe the same kind of procedure. The pairwise family is Wilcoxon tests with the
+  chosen correction.
+- **Dunn's test** — the rank-based post-hoc of a Kruskal-Wallis test: ranks are pooled over
+  every group of a panel, the variance is corrected for ties, and the chosen correction is
+  applied to the two-sided p. It needs three or more groups in a panel, where it can reach
+  0.05 at n = 3 and pairwise Wilcoxon tests cannot. A panel with two groups is left untested,
+  and the figure and the row say so: there the normal approximation would call 3 versus 3
+  significant (p = 0.0495) when the exact rank p is 0.1. Use Wilcoxon for two groups. With fewer
+  than five replicates per group the p is a rough approximation. The ranks are pooled within a panel, while the omnibus
+  ranks the whole figure. No interval is defined, so none is reported.
 
 ### Assumption diagnostics
 
@@ -585,6 +628,7 @@ Rscript tests/test_end_to_end.R            # optionally: ... path/to/your.csv
 Rscript tests/test_legend_key.R
 Rscript tests/test_paper_style.R
 Rscript tests/test_data_loading.R
+Rscript tests/test_loop_2026_12.R
 ```
 
 `test_end_to_end.R` drives the real Shiny server with a real uploaded CSV, so it covers
@@ -620,6 +664,9 @@ renders the SVG its CSV renders.
 It drives the server the way the browser does, including a new file arriving while the
 column menus still hold the old file's names, and fails on any raw R error in any output.
 
+`test_loop_2026_12.R` has one section per finding in `LOOP-2026-12.md`, each checked
+against base R, a hand calculation or another package.
+
 Multiple-comparison correction options include:
 
 - BH
@@ -631,7 +678,7 @@ The **scope** of that correction — across every comparison in the figure, or w
 panel or group — is honoured by all of the t-test, rank-test and `emmeans` paths, and the
 scope actually used is recorded in the `adjustment_scope` column of `statistics.csv`.
 (Before 0.2.0 the `emmeans` path silently corrected globally whatever the control said.)
-Tukey and Dunnett are the exception, and say so: they control the family-wise error
+Tukey, Dunnett and Sidak are the exception, and say so: they control the family-wise error
 themselves, so the app's correction is disabled rather than applied on top.
 
 Statistic labels can be shown as significance stars or exact adjusted values.
@@ -658,6 +705,7 @@ For manuscript figures, a good starting workflow is:
 - `tests/test_data_loading.R`, `tests/fixtures/`: the data-loading suite and the files it loads.
 - `dummy_cfu_example.csv`: synthetic example/template data.
 - `CHANGELOG.md`: release history, including which versions produce comparable statistics.
+- `LOOP-2026-12.md`: the December 2026 review and what was done about each finding.
 - `AUDIT-2026-09.md`: the September 2026 statistical audit and what was done about each finding.
 - `outputs/`: local validation outputs and screenshots.
 

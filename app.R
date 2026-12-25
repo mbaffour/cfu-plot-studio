@@ -15,7 +15,7 @@ demo_file <- "dummy_cfu_example.csv"
 # code that produced it is not reproducible, so this constant is the single
 # source of truth for the UI footer, the manifest, the bundle README and
 # CITATION.cff -- bump all of them together.
-APP_VERSION <- "0.4.1"
+APP_VERSION <- "0.4.2"
 
 # Git SHA of the working tree, when the app is run from a checkout. Absent in a
 # plain download, which is why it is optional rather than part of APP_VERSION.
@@ -62,6 +62,13 @@ size_to_inches <- function(x, units, fallback = NA_real_) {
   x <- suppressWarnings(as.numeric(x))
   if (length(x) != 1 || is.na(x) || !is.finite(x) || x <= 0) return(fallback)
   if (identical(units, "mm")) x / MM_PER_INCH else x
+}
+
+# Where a figure of this size goes on a slide: centred, never enlarged.
+slide_placement <- function(width, height, slide) {
+  scale <- min(1, slide$width / width, slide$height / height)
+  w <- width * scale; h <- height * scale
+  list(left = (slide$width - w) / 2, top = (slide$height - h) / 2, width = w, height = h, scale = scale)
 }
 
 # Emit a live function's own source into the exported reproducible script, so
@@ -346,6 +353,28 @@ collect_plot_settings <- function(input) {
   Filter(function(x) !is.null(x) && length(x) > 0, out)
 }
 
+# Settings whose controls are rebuilt with the data or the axis. A preset's
+# update message reaches the old control, which is then replaced by a new one at
+# its default: a survival preset came back on the wrong baseline, axis and
+# limits, and with replicate matching off, which moves the p values. A preset
+# therefore also hands these to the rebuilt controls.
+rebuilt_setting_ids <- c("surv_baseline", "surv_readout", "surv_scale", "surv_match_replicates", "y_min", "y_max")
+
+# Which y axis the two limit boxes describe; their numbers mean different things.
+axis_kind_of <- function(plot_mode, y_mode) {
+  if (identical(plot_mode, "survival")) "survival" else y_mode %||% "log10"
+}
+
+# What a rebuilt menu shows: the choice in force where it still exists. If
+# everything was selected before, everything is selected now, so a level that
+# has just appeared is not left out. `was` is the menu's previous choices.
+kept_choice <- function(current, was, levels_vec, default, multiple = FALSE) {
+  current <- as.character(unlist(current))
+  if (multiple && length(was) > 0 && setequal(current, was)) return(levels_vec)
+  current <- current[current %in% levels_vec]
+  if (length(current) == 0) default else if (multiple) current else current[1]
+}
+
 # A paper style is a STYLE: on load it leaves alone the settings that belong
 # to one figure, so the title, the plot mode, the axis range and the comparison
 # of the figure in front of the user survive. Named by what the user sees; the
@@ -368,6 +397,20 @@ plot_settings_payload <- function(input, sample_palette = NULL, time_palette = N
     created_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
     settings = settings
   )
+}
+
+# The settings inside a preset or paper style as read_json() returns it, or NULL
+# when the file is valid JSON that is not one: a bare number, a list of numbers,
+# or an object with nothing this app knows. Reading `$settings` off the first
+# two used to end the session, and at start-up the app with it.
+settings_from_json <- function(x) {
+  named <- function(v) is.list(v) && length(v) > 0 && !is.null(names(v)) && !is.data.frame(v)
+  if (!named(x)) return(NULL)
+  settings <- if ("settings" %in% names(x)) x$settings else x
+  known <- c(plot_setting_ids, "bar_palette", "sample_palette", "time_palette",
+             "sample_color_1", "sample_color_2", "time_color_1", "time_color_2")
+  if (!named(settings) || !any(names(settings) %in% known)) return(NULL)
+  settings
 }
 
 # Where the paper style lives: paper_style.json beside app.R (shiny::runApp and
@@ -420,7 +463,7 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
       "SD" = "bars show the geometric mean, error bars the geometric mean x/÷ 10^SD of log10(CFU)",
       "SEM" = "bars show the geometric mean, error bars the geometric mean x/÷ 10^SEM of log10(CFU)",
       "95% CI" = "bars show the geometric mean with a 95% CI computed on log10(CFU) and back-transformed",
-      "IQR" = "intervals show the median and IQR (Q1-Q3) computed on log10(CFU) and back-transformed",
+      "IQR" = "centres show the geometric mean, error bars the interquartile range (Q1-Q3) computed on log10(CFU) and back-transformed",
       "Range (min-max)" = "intervals show the min-max range of the replicates",
       paste0("error bars: ", error_type, " computed on log10(CFU) and back-transformed")
     ))
@@ -430,7 +473,8 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
     "SD" = paste0("error bars show mean ± SD", scale_txt),
     "SEM" = paste0("error bars show mean ± SEM", scale_txt),
     "95% CI" = paste0("error bars show mean with 95% CI", scale_txt),
-    "IQR" = "intervals show median IQR (Q1-Q3)",
+    # The drawn centre is the mean in every mode; no median is on the figure.
+    "IQR" = paste0("centres show the mean, error bars the interquartile range (Q1-Q3)", scale_txt),
     "Range (min-max)" = "intervals show min-max range",
     paste0("error bars: ", error_type)
   )
@@ -441,11 +485,61 @@ error_type_caption <- function(error_type, variation_display = "errorbar",
 # star-annotated figure reads as protected post-hoc testing, so the app now
 # offers the classical post-hoc procedures instead of only implying them.
 is_emmeans_method <- function(m) {
-  isTRUE((m %||% "") %in% c("emmeans", "emmeans_tukey", "emmeans_dunnett"))
+  isTRUE((m %||% "") %in% c("emmeans", "emmeans_tukey", "emmeans_dunnett", "emmeans_sidak"))
 }
 
+# "emmeans_sidak" is not a menu choice: it is what emmeans runs when Tukey is
+# asked for on comparisons with a control (see run_contrast).
 emmeans_adjust_for <- function(m) {
-  switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "none")
+  switch(m %||% "", "emmeans_tukey" = "tukey", "emmeans_dunnett" = "dunnettx", "emmeans_sidak" = "sidak", "none")
+}
+
+# Why Dunn's test leaves a two-group panel alone. With two groups its pooled ranks
+# are the Wilcoxon ranks, but its normal approximation puts full separation at
+# n = 3 at p = 0.0495, where the exact p is 0.1.
+DUNN_NEEDS_THREE <- paste(
+  "Dunn's test compares groups after a Kruskal-Wallis test, so it needs three or more groups in the panel;",
+  "this one has fewer. Use the Wilcoxon rank-sum test, whose p is exact at small n unless values are tied.")
+
+# What the statistics table in front of the figure actually is, read off the
+# table: the caption, the default subtitle and the notes name this, not the menu
+# choice. The two differ when a survival figure is asked for an emmeans method
+# (Welch runs), when Dunnett is asked for on an all-pairs comparison (it is not
+# defined there), and when no test could run at all. NULL means "not known":
+# the caption then falls back on the settings, as an older script expects.
+effective_statistics <- function(stats, stats_method = "welch") {
+  # `note` is what the caption adds when Dunn's test had panels it cannot test.
+  untested <- if (is.data.frame(stats) && "message" %in% names(stats)) sum(stats$message %in% DUNN_NEEDS_THREE) else 0
+  none <- list(ran = FALSE, stats_method = stats_method, p_adjust = "none")
+  if (untested > 0) none$note <- "Dunn's test needs three or more groups in a panel"
+  if (!is.data.frame(stats) || nrow(stats) == 0 || !"p.value" %in% names(stats)) return(none)
+  if (!any(is.finite(stats$p.value))) return(none)
+  test <- as.character(stats[["test"]][1] %||% "")
+  emm <- as.character(stats[["emmeans_adjust"]][1] %||% "none")
+  method <- if (grepl("emmeans", test, fixed = TRUE)) {
+    switch(emm, "tukey" = "emmeans_tukey", "dunnettx" = "emmeans_dunnett", "sidak" = "emmeans_sidak", "emmeans")
+  } else if (grepl("^Wilcoxon", test)) "wilcoxon"
+    else if (grepl("^Dunn", test)) "dunn"
+    else if (grepl("^Student", test)) "student"
+    else if (grepl("^Paired", test)) "paired"
+    else "welch"
+  ran <- list(ran = TRUE, stats_method = method, p_adjust = as.character(stats$p_adjust_method[1] %||% "BH"))
+  if (untested > 0) ran$note <- "panels with two groups are not tested"
+  ran
+}
+
+DEFAULT_SUBTITLE <- "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"
+
+# The subtitle the app writes by itself, for the test that ran. Text the user
+# typed is never touched; only the untouched default follows the statistics.
+default_subtitle_for <- function(eff, marks_shown = TRUE) {
+  if (!isTRUE(eff$ran) || !isTRUE(marks_shown)) return(NULL)
+  fw <- emmeans_adjust_for(eff$stats_method)
+  what <- if (identical(fw, "tukey")) "Tukey HSD" else if (identical(fw, "dunnettx")) "Dunnett" else if (identical(fw, "sidak")) "Sidak-adjusted" else
+    switch(eff$p_adjust, "BH" = "BH-adjusted", "holm" = "Holm-adjusted", "bonferroni" = "Bonferroni-adjusted",
+           "none" = "uncorrected", paste0(eff$p_adjust, "-adjusted"))
+  sym <- if (!identical(fw, "none") || identical(eff$p_adjust, "none")) "p" else "q"
+  paste0("Stars show ", what, " comparisons: ns, * ", sym, "<0.05, ** ", sym, "<0.01, *** ", sym, "<0.001")
 }
 
 # Names the statistical test + multiple-comparison correction for figure captions.
@@ -455,12 +549,16 @@ stats_caption <- function(stats_method, p_adjust) {
     "welch" = "Welch t-test on log10(CFU)",
     "student" = "Student t-test on log10(CFU)",
     "wilcoxon" = "Wilcoxon rank-sum test on log10(CFU)",
+    "dunn" = "Dunn's test (normal approximation) on log10(CFU)",
+    # Not a menu choice: what matched replicates turn either t-test into.
+    "paired" = "paired t-test on log10(CFU)",
     "emmeans" = "linear model + emmeans on log10(CFU)",
     "emmeans_tukey" = "linear model + emmeans on log10(CFU), Tukey HSD post-hoc",
     "emmeans_dunnett" = "linear model + emmeans on log10(CFU), Dunnett post-hoc versus the control",
+    "emmeans_sidak" = "linear model + emmeans on log10(CFU), Sidak-adjusted comparisons with the control",
     "statistical test"
   )
-  # Tukey and Dunnett carry their own family-wise control; reporting a second
+  # Tukey, Dunnett and Sidak carry their own family-wise control; reporting a second
   # correction on top would describe a procedure that did not run.
   if (is_emmeans_method(stats_method) && !identical(emmeans_adjust_for(stats_method), "none")) {
     return(paste0(test_txt, "; family-wise error controlled by that procedure"))
@@ -587,6 +685,16 @@ lod_rule_label <- function(lod_mode, lod_value, lod_rule) {
          format(as.numeric(lod_value), scientific = FALSE), ")")
 }
 
+# Positive counts under the LOD are kept as counted, which can leave them below a
+# zero that was set to the LOD.
+below_lod_sentence <- function(n, lod_value, lod_rule) {
+  paste0(n, if (n == 1) " well has a count" else " wells have a count", " above zero but below the limit of detection (",
+         format(as.numeric(lod_value), scientific = FALSE), "). ", if (n == 1) "It is" else "They are",
+         " plotted and tested as counted, so ", if (n == 1) "it" else "they",
+         " can sit below a zero count, which is set to ", if (identical(lod_rule, "half")) "half of it" else "it",
+         ". Check the limit or the counts.")
+}
+
 # ---------------------------------------------------------------------------
 # Roles a file may not have
 # ---------------------------------------------------------------------------
@@ -627,6 +735,11 @@ mapped_roles <- function(raw, mapping) {
          paste0("'", wanted[absent], "'", collapse = ", "), "). Columns found: ",
          paste0("'", names(raw), "'", collapse = ", "), ".", call. = FALSE)
   }
+  # 0.5 and 0,5 in one column: two readings of a count, two names for one dose.
+  for (col in stats::na.omit(c(mapping$cfu, optional[names(optional) != "replicate"]))) {
+    refusal <- if (identical(col, mapping$cfu) || column_is_numeric_like(raw[[col]])) attr(raw[[col]], "mixed_marks")
+    validate(need(is.null(refusal), refusal))
+  }
   pick <- function(col) as.character(raw[[col]])
   sample <- pick(mapping$sample)
   concentration <- if (role_is_none(mapping$concentration)) rep("", n) else pick(mapping$concentration)
@@ -639,7 +752,7 @@ mapped_roles <- function(raw, mapping) {
   list(
     sample = sample, concentration = concentration, time = time, replicate = replicate,
     cfu_raw = raw[[mapping$cfu]],
-    cfu = suppressWarnings(as.numeric(raw[[mapping$cfu]]))
+    cfu = count_values(raw[[mapping$cfu]])
   )
 }
 
@@ -850,8 +963,8 @@ raw_qc_summary <- function(raw, mapping) {
               if (no_time) "Unique timepoints (no time column)" else "Unique timepoints"),
     value = c(
       nrow(raw),
-      sum(is.na(suppressWarnings(as.numeric(raw[[mapping$cfu]])))),
-      sum(suppressWarnings(as.numeric(raw[[mapping$cfu]])) <= 0, na.rm = TRUE),
+      sum(is.na(count_values(raw[[mapping$cfu]]))),
+      sum(count_values(raw[[mapping$cfu]]) <= 0, na.rm = TRUE),
       n_distinct(raw[[mapping$sample]]),
       if (no_conc) 0L else n_distinct(raw[[mapping$concentration]]),
       if (no_time) 0L else n_distinct(raw[[mapping$time]])
@@ -938,21 +1051,176 @@ detect_csv_format <- function(path) {
   else "comma"
 }
 
+# The decimal mark is read off the cells, never assumed from the delimiter. The
+# delimiter used to settle it -- ";" meant decimal comma, "," and tab meant
+# decimal point -- and readr then deletes the other mark wherever it stands, so
+# 1.5E+08 in a semicolon file loaded as 1.5e9 and 1,5E+08 in a tab file likewise,
+# with no warning.
+#
+# What one cell says about the mark:
+#   "." or ","   settled: both marks present (the last is the decimal), a mark
+#                repeated in groups of three (it is a thousands separator, so
+#                the decimal is the other one), or one mark that cannot be a
+#                thousands separator (1.5, 0.125, 1234.567, 1.234E+08)
+#   "?."  "?,"   one mark followed by exactly three digits: 1.234 is either
+#                1234 or 1.234, and the cell alone cannot say which
+#   ""           a number with no mark
+#   NA           not a number
+# Whole-column steps, no function call per cell: a sheet of 20,000 rows goes through
+# here several times.
+decimal_mark_evidence <- function(x) {
+  x <- trimws(as.character(x))
+  out <- rep(NA_character_, length(x))
+  at <- which(grepl("^[+-]?[0-9.,]*([eE][+-]?[0-9]+)?$", x) & grepl("[0-9]", sub("[eE].*$", "", x)))
+  if (length(at) == 0) return(out)
+  has_exp <- grepl("[eE]", x[at])
+  body <- sub("^[+-]", "", sub("[eE].*$", "", x[at]))
+  dots <- nchar(gsub("[^.]", "", body))
+  commas <- nchar(gsub("[^,]", "", body))
+  mark <- ifelse(dots > 0, ".", ",")                # the only mark, where there is one kind
+  other <- ifelse(dots > 0, ",", ".")
+  last <- sub("^.*([.,])[0-9]*$", "\\1", body)      # the later one, where there are both
+  last_repeats <- (last == "." & dots > 1) | (last == "," & commas > 1)
+  grouped <- grepl("^[0-9]{1,3}([.,][0-9]{3})+$", body)
+  two_ways <- !has_exp & grepl("^[1-9][0-9]{0,2}[.,][0-9]{3}$", body)
+  out[at] <- ifelse(dots + commas == 0, "",
+             ifelse(dots > 0 & commas > 0, ifelse(last_repeats, NA_character_, last),
+             ifelse(dots + commas > 1, ifelse(grouped, other, NA_character_),
+             ifelse(two_ways, paste0("?", mark), mark))))
+  out
+}
+
+# A number written with `mark` as the decimal, as R writes it: 1.234,5 -> 1234.5.
+canonical_number_text <- function(x, mark) {
+  x <- gsub(if (identical(mark, ",")) "." else ",", "", x, fixed = TRUE)
+  if (identical(mark, ",")) sub(",", ".", x, fixed = TRUE) else x
+}
+
+# One decimal mark per column of a table read as text. A column nothing settles
+# follows the rest of the file, and failing that the dialect's own default
+# (comma for a semicolon file, point otherwise). For a column that uses both marks
+# as the decimal no reading is right for every cell: `mixed` holds the sentence
+# that refuses it, for whoever wants to use it as numbers.
+# `notes` are the sentences the import banner shows; a file of plain numbers or
+# decimal points gets none. They leave out a column of names that merely look
+# like numbers, which stays as written. `col_notes` holds what would be said of a
+# mostly-text column, for the day the user picks it as the counts.
+plan_decimal_marks <- function(text, default = ".", dialect = "comma") {
+  ev <- lapply(text, decimal_mark_evidence)
+  nm <- names(text)
+  role <- vapply(nm, header_role, character(1), USE.NAMES = FALSE)
+  filled <- vapply(text, function(x) sum(!is.na(x) & nzchar(trimws(x))), numeric(1))
+  n_num <- vapply(ev, function(e) sum(!is.na(e)), numeric(1))
+  # A column of counts is one whose header says so, however many of its cells
+  # read TNTC, or one that is at least half numbers.
+  numeric_like <- n_num > 0 & (n_num >= 0.5 * filled | role == "cfu")
+  names_col <- role %in% c("sample", "treatment", "time", "replicate", "aux") & n_num < filled
+  marks <- rep(NA_character_, length(text))
+  mixed <- vector("list", length(text))
+  example <- function(j, what) trimws(text[[j]][which(ev[[j]] == what)[1]])
+  for (j in which(n_num > 0)) {
+    seen <- intersect(c(".", ","), ev[[j]])
+    if (length(seen) == 1) marks[j] <- seen
+    if (length(seen) == 2) mixed[[j]] <- paste0(
+      "The column '", nm[j], "' mixes decimal points and decimal commas (for example '", example(j, "."),
+      "' and '", example(j, ","), "'), so its numbers cannot be read safely. Write them all one way and ",
+      "upload the file again.")
+  }
+  is_mixed <- lengths(mixed) > 0
+  settled <- unique(marks[numeric_like & !is.na(marks)])
+  rest <- if (length(settled) == 1) settled else default
+  open <- is.na(marks) & !is_mixed
+  marks[is.na(marks)] <- rest
+
+  has <- function(what) vapply(ev, function(e) any(e %in% what), logical(1))
+  describe <- function(cols) {
+    here <- seq_along(ev) %in% cols & !is_mixed
+    notes <- character(0)
+    pointed <- which(here & marks == "." & has(c(".", "?.")))
+    comma <- which(here & marks == "," & has(c(",", "?,")))
+    # Quote the count column when it is one of them: that is the number that matters.
+    one <- function(cols, mark) {
+      j <- c(cols[role[cols] == "cfu"], cols)[1]
+      cell <- trimws(text[[j]][which(ev[[j]] %in% c(mark, paste0("?", mark)))[1]])
+      paste0("'", cell, "' in '", nm[j], "' is ", format(as.numeric(canonical_number_text(cell, mark)), digits = 7))
+    }
+    if (length(comma) > 0) notes <- c(notes, paste0("Numbers read with a decimal comma (", one(comma, ","), ")."))
+    if (length(pointed) > 0 && (identical(default, ",") || length(comma) > 0)) {
+      notes <- c(notes, paste0("Numbers read with a decimal point (", one(pointed, "."), ")",
+                               if (identical(dialect, "semicolon")) ", although the file is semicolon-separated" else "", "."))
+    }
+    # 1.234 with nothing else in its column to settle it.
+    for (j in which(here & open & has(c("?.", "?,")))) {
+      grouped <- setdiff(c(".", ","), marks[j])
+      if (!any(ev[[j]] == paste0("?", grouped), na.rm = TRUE)) {
+        # 7.123 in a comma-separated file is an ordinary decimal: nothing to say.
+        if (identical(marks[j], default) && identical(default, ".")) next
+      }
+      cell <- trimws(text[[j]][which(ev[[j]] %in% c("?.", "?,"))[1]])
+      notes <- c(notes, paste0(
+        "Check the column '", nm[j], "': '", cell, "' can be read two ways and was read as ",
+        format(as.numeric(canonical_number_text(cell, marks[j])), big.mark = "", scientific = FALSE, digits = 15), "."))
+    }
+    notes
+  }
+  shown <- which(numeric_like & !names_col)
+  col_notes <- lapply(seq_along(ev), function(j) if (n_num[j] > 0 && !(j %in% shown)) describe(j) else character(0))
+  used <- unique(marks[setdiff(shown, which(is_mixed))])
+  list(marks = marks, numeric_like = numeric_like, has_number = n_num > 0, mixed = mixed, is_count = role == "cfu", base = rest,
+       used = if (length(used) > 0) used else rest, notes = describe(shown), col_notes = col_notes)
+}
+
+# The numbers among the cells of a text column, written as R writes them.
+point_decimals <- function(x, mark) {
+  is_num <- !is.na(decimal_mark_evidence(x))
+  x[is_num] <- canonical_number_text(x[is_num], mark)
+  x
+}
+
+# The numbers in a column of counts. as.numeric() knows only the decimal point: it
+# would lose 1,5E+08 beside a "TNTC" and read 1.234 meaning 1234 as 1.234. A column
+# whose header says it holds counts is rewritten when it is read. Any other text
+# column stays as written, because it may hold names, and carries the decimal mark
+# it was found to use. Every place that wants counts comes through here.
+count_values <- function(x) {
+  if (is.numeric(x)) return(as.numeric(x))
+  mark <- attr(x, "decimal_mark")
+  x <- as.character(x)
+  suppressWarnings(as.numeric(if (is.null(mark)) x else point_decimals(x, mark)))
+}
+
 read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "unique") {
   fmt <- if (identical(csv_format, "auto") || is.null(csv_format)) detect_csv_format(path) else csv_format
-  raw <- switch(
-    fmt,
-    # A semicolon-separated file is a decimal-comma file in practice: that is
-    # the whole reason the separator was changed.
-    "semicolon" = readr::read_delim(
-      path, delim = ";", show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair,
-      locale = readr::locale(decimal_mark = ",", grouping_mark = ".")
-    ),
-    "tab" = readr::read_delim(path, delim = "\t", show_col_types = FALSE, trim_ws = TRUE,
-                              skip = skip, name_repair = name_repair),
-    readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE, skip = skip, name_repair = name_repair)
-  )
+  delim <- switch(fmt, semicolon = ";", tab = "\t", ",")
+  dialect_mark <- if (identical(fmt, "semicolon")) "," else "."
+  mark_locale <- function(mark) readr::locale(decimal_mark = mark, grouping_mark = if (mark == ",") "." else ",")
+  read <- function(mark, ...) {
+    if (identical(delim, ",")) readr::read_csv(path, show_col_types = FALSE, trim_ws = TRUE, skip = skip,
+                                               name_repair = name_repair, locale = mark_locale(mark), ...)
+    else readr::read_delim(path, delim = delim, show_col_types = FALSE, trim_ws = TRUE, skip = skip,
+                           name_repair = name_repair, locale = mark_locale(mark), ...)
+  }
+  text <- suppressWarnings(suppressMessages(read(dialect_mark, col_types = readr::cols(.default = "c"))))
+  plan <- plan_decimal_marks(text, dialect_mark, fmt)
+  raw <- read(plan$base)
+  if (identical(dim(raw), dim(text))) {
+    for (j in which(plan$has_number)) {
+      if (length(plan$mixed[[j]]) > 0) {
+        raw[[j]] <- structure(text[[j]], mixed_marks = plan$mixed[[j]])
+        next
+      }
+      if (plan$numeric_like[j] && !identical(plan$marks[j], plan$base)) {
+        raw[[j]] <- readr::parse_guess(text[[j]], locale = mark_locale(plan$marks[j]))
+      }
+      if (!is.character(raw[[j]])) next
+      if (plan$is_count[j]) raw[[j]] <- point_decimals(raw[[j]], plan$marks[j])
+      else attr(raw[[j]], "decimal_mark") <- plan$marks[j]      # for count_values()
+    }
+  }
   attr(raw, "csv_format") <- fmt
+  attr(raw, "decimal_mark") <- plan$used
+  attr(raw, "column_notes") <- plan$col_notes
+  attr(raw, "number_notes") <- plan$notes
   raw
 }
 
@@ -974,9 +1242,8 @@ read_cfu_csv <- function(path, csv_format = "auto", skip = 0, name_repair = "uni
 #                          done -- the banner, the manifest, the bundle README
 #                          and recreate_figure.R all read that description.
 #
-# Cells are typed by readr or readxl exactly as before; nothing here re-parses
-# a number, so scientific notation, thousands separators, decimal commas and
-# "TNTC" behave as they always have.
+# Cells are typed by readr or readxl in read_cfu_csv() and read_cfu_file();
+# nothing after that re-parses a number.
 TABLE_LAYOUTS <- c(
   "Detect automatically" = "auto",
   "Long (one row per plate)" = "long",
@@ -1005,6 +1272,38 @@ ROLE_CANDIDATES <- list(
 quote_names <- function(x) paste0("'", x, "'", collapse = ", ")
 
 count_phrase <- function(n, one, many = paste0(one, "s")) paste(n, if (n == 1) one else many)
+
+# The unit a time column's header names: "Time (h)", "Time_min", "Hours",
+# "Timepoint [days]". NULL when it names none. Only a unit standing on its own
+# counts; the "s" of "Times" does not.
+time_header_unit <- function(header) {
+  if (role_is_none(header)) return(NULL)
+  words <- strsplit(tolower(gsub("([a-z])([A-Z])", "\\1 \\2", header)), "[^a-z]+")[[1]]
+  words <- words[nzchar(words)]
+  units <- list(h = c("h", "hr", "hrs", "hour", "hours"), min = c("min", "mins", "minute", "minutes"),
+                s = c("s", "sec", "secs", "second", "seconds"), d = c("d", "day", "days"))
+  hit <- names(units)[vapply(units, function(u) any(words %in% u), logical(1))]
+  if (length(hit) == 1) hit else NULL
+}
+
+# What the banner says about the unit on the timepoint labels, or NULL. `used`
+# is the unit in force, `append` whether it is written on the labels.
+time_unit_sentence <- function(header, times, used, append = TRUE) {
+  numeric_times <- any(!is.na(times)) && all(!is.na(suppressWarnings(as.numeric(as.character(times[!is.na(times)])))))
+  if (role_is_none(header) || !isTRUE(append) || !numeric_times || !nzchar(trimws(used %||% ""))) return(NULL)
+  used <- trimws(used)
+  named <- time_header_unit(header)
+  if (is.null(named)) {
+    return(paste0("The header '", header, "' names no unit; times are labelled in ", used,
+                  ". Change it under Time unit suffix."))
+  }
+  if (identical(time_header_unit(used) %||% used, named)) {
+    if (identical(named, "min")) return(NULL)
+    return(paste0("Times are labelled in ", used, ", read from the header '", header, "'."))
+  }
+  paste0("Check the time unit: the header says '", header, "' but times are labelled in ", used,
+         ". Change it under Time unit suffix.")
+}
 
 # What the first bytes say the file is, whatever it is called. An .xlsx is a
 # zip archive and an .xls an OLE container; read as text, either is garbage.
@@ -1164,6 +1463,9 @@ read_cfu_file <- function(path, name = basename(path), csv_format = "auto", shee
       return(import_failure(paste0("'", name, "' could not be read as a delimited text table. ",
                                    "Check the CSV dialect, or save the sheet again as CSV."), info))
     }
+    info$decimal_mark <- attr(dat, "decimal_mark")
+    info$number_notes <- attr(dat, "number_notes")
+    info$column_notes <- attr(dat, "column_notes")
   }
 
   nm <- names(dat)
@@ -1182,10 +1484,32 @@ read_cfu_file <- function(path, name = basename(path), csv_format = "auto", shee
 column_is_numeric_like <- function(x) {
   if (is.numeric(x)) return(any(!is.na(x)))
   if (is.logical(x) || inherits(x, c("Date", "POSIXt"))) return(FALSE)
-  x <- as.character(x)
-  x <- x[!is.na(x) & nzchar(trimws(x))]
-  if (length(x) == 0) return(FALSE)
-  mean(!is.na(suppressWarnings(as.numeric(x)))) >= 0.5
+  filled <- !is.na(x) & nzchar(trimws(as.character(x)))
+  if (!any(filled)) return(FALSE)
+  mean(number_cells(x)[filled]) >= 0.5
+}
+
+# Which cells hold a number, also in a column whose decimal mark cannot be settled.
+number_cells <- function(x) {
+  if (is.null(attr(x, "mixed_marks"))) !is.na(count_values(x)) else !is.na(decimal_mark_evidence(x))
+}
+
+# What is written where a plate could not be counted: TNTC, TFTC, TMTC, ND, "too many",
+# "<30", ">300". No strain or treatment is called that.
+UNCOUNTED_PATTERN <- paste0(
+  "^(?:(?:tntc|tftc|tmtc)(?:[^a-z0-9].*)?|too (?:many|numerous|few)(?: to count)?|uncountable|",
+  "n[./]?d\\.?|not (?:determined|detected|counted|done)|[<>]=? *[0-9][0-9.,]*(?:e[+-]?[0-9]+)?)$")
+uncounted_cells <- function(x) {
+  if (!is.character(x)) return(rep(FALSE, length(x)))
+  grepl(UNCOUNTED_PATTERN, trimws(x), ignore.case = TRUE, perl = TRUE)
+}
+# A text column in which every filled cell is a number or one of those is a column of
+# counts, however few the numbers are.
+column_is_counts_with_gaps <- function(x) {
+  if (!is.character(x)) return(FALSE)
+  filled <- !is.na(x) & nzchar(trimws(x))
+  gaps <- uncounted_cells(x)
+  any(gaps) && all((number_cells(x) | gaps)[filled])
 }
 
 column_is_empty <- function(x) all(is.na(x) | !nzchar(trimws(as.character(x))))
@@ -1238,8 +1562,17 @@ sample_header_base <- function(h) {
   trimws(sub("[ ._-]+(?:bio[ ._-]*)?(?:rep|replicate)[ ._-]*\\d+$", "", trimws(h), ignore.case = TRUE, perl = TRUE))
 }
 
-# Step 2: one row per column -- is it empty, is it numbers, what its header says.
+# Step 2: one row per column -- is it empty, is it numbers, what its header says,
+# and whether it holds plates that could not be counted, which no id column does.
+# ND in a column that is otherwise numbers does not show that: an isolate or a passage
+# can be "not determined" too.
 classify_table_columns <- function(df) {
+  has_uncounted <- function(x) {
+    gaps <- uncounted_cells(x)
+    if (!any(gaps)) return(FALSE)
+    nd <- grepl("^(?:n[./]?d\\.?|not (?:determined|done))$", trimws(x), ignore.case = TRUE, perl = TRUE)
+    any(gaps & !nd) || !column_is_numeric_like(x)
+  }
   nm <- names(df)
   nm[is.na(nm)] <- ""
   out <- data.frame(
@@ -1248,8 +1581,14 @@ classify_table_columns <- function(df) {
     empty = vapply(df, column_is_empty, logical(1), USE.NAMES = FALSE),
     numeric = vapply(df, column_is_numeric_like, logical(1), USE.NAMES = FALSE),
     role = vapply(nm, header_role, character(1), USE.NAMES = FALSE),
+    uncounted = vapply(df, has_uncounted, logical(1), USE.NAMES = FALSE),
     stringsAsFactors = FALSE
   )
+  # In a wide table a strain that overgrew is a column of mostly TNTC: still a sample,
+  # not a list of names. Only here, where the layout is decided; guess_roles() keeps
+  # asking for the counts of a long table whose header does not name them.
+  out$numeric <- out$numeric | (out$role %in% c("", "sample", "cfu") &
+    vapply(df, column_is_counts_with_gaps, logical(1), USE.NAMES = FALSE))
   # A first column with no header, beside named columns, is the row labels of
   # a wide table (times or doses down the side), never a sample of its own --
   # unless it just counts the rows (what write.csv() adds), which labels nothing.
@@ -1277,7 +1616,7 @@ plan_table_layout <- function(df, layout = "auto") {
   # 1, 2, 3) or a sample called "Vector" in a wide table. It is ids only when
   # it holds small whole numbers and the other value columns do not.
   small_whole <- function(p) {
-    v <- suppressWarnings(as.numeric(df[[p]]))
+    v <- count_values(df[[p]])
     v <- v[!is.na(v)]
     length(v) > 0 && all(v == round(v)) && max(abs(v)) < 1000
   }
@@ -1285,7 +1624,8 @@ plan_table_layout <- function(df, layout = "auto") {
   if (any(named_sample)) {
     others <- live$pos[live$numeric & !is_id & !named_sample]
     others_small <- length(others) > 0 && all(vapply(others, small_whole, logical(1)))
-    is_id[named_sample] <- vapply(live$pos[named_sample], small_whole, logical(1)) & !others_small
+    is_id[named_sample] <- vapply(live$pos[named_sample], small_whole, logical(1)) & !others_small &
+      !live$uncounted[named_sample]
   }
   ids <- live[is_id, , drop = FALSE]
   values <- live[!is_id, , drop = FALSE]            # numeric, and not named as an id
@@ -1348,8 +1688,8 @@ plan_table_layout <- function(df, layout = "auto") {
   # equally often (a replicate, a time, a dose) beside measurements -- are the
   # id columns of a long table. A sample that was sterilised (a column of
   # zeros) is not that: it does not cycle through a set of values.
-  id_like <- vapply(values$pos, function(p) {
-    v <- suppressWarnings(as.numeric(df[[p]]))
+  id_like <- !values$uncounted & vapply(values$pos, function(p) {
+    v <- count_values(df[[p]])
     v <- v[!is.na(v)]
     counts <- table(v)
     length(counts) >= 2 && length(counts) < length(v) && all(v == round(v)) && max(abs(v)) < 1000 &&
@@ -1365,7 +1705,7 @@ plan_table_layout <- function(df, layout = "auto") {
 wide_cell_values <- function(x) {
   if (is.numeric(x)) return(list(value = as.numeric(x), blank = is.na(x)))
   chr <- as.character(x)
-  list(value = suppressWarnings(as.numeric(chr)), blank = is.na(chr) | !nzchar(trimws(chr)))
+  list(value = count_values(x), blank = is.na(chr) | !nzchar(trimws(chr)))
 }
 
 # Names for the columns a reshape adds, kept clear of the id columns it keeps.
@@ -1548,12 +1888,28 @@ import_cfu_file <- function(path, name = basename(path), csv_format = "auto", sh
   if (!isTRUE(read$ok)) return(import_failure(read$message, info))
   plan <- plan_table_layout(read$data, layout)
   if (identical(plan$layout, "unreadable")) return(import_failure(plan$how, info))
+  # A column with both decimal marks stops the import when the figure would read
+  # numbers, doses or times from it; an unused one is left as written.
+  refused <- function(cols) unlist(lapply(cols, function(col) attr(read$data[[col]], "mixed_marks")))[1]
+  if (!identical(plan$layout, "long")) {
+    kept <- plan$id_pos[plan$columns$role[match(plan$id_pos, plan$columns$pos)] != "aux"]
+    refusal <- refused(c(plan$value_pos, kept))
+    if (!is.null(refusal)) return(import_failure(refusal, info))
+    # The mark is named once, with one example, however many samples share it.
+    notes <- c(info$number_notes, unlist(info$column_notes[plan$value_pos]))
+    info$number_notes <- notes[!(grepl("^Numbers read with", notes) & duplicated(sub(" \\(.*$", "", notes)))]
+  }
   info$layout <- plan$layout
   info$layout_how <- if (identical(plan$how, "set by hand")) "set by hand" else "detected automatically"
   if (identical(plan$layout, "long")) {
     dat <- read$data
     names(dat) <- repair_names_unique(names(dat))
     roles <- guess_roles(dat)
+    if (!is.null(info$column_notes)) names(info$column_notes) <- names(dat)
+    used <- unlist(roles[c("cfu", "concentration", "time")])
+    used <- used[used %in% names(dat) & (used == roles$cfu | vapply(used, function(u) u %in% names(dat) && column_is_numeric_like(dat[[u]]), logical(1)))]
+    refusal <- refused(match(used, names(dat)))
+    if (!is.null(refusal)) return(import_failure(refusal, info))
   } else {
     shaped <- if (identical(plan$layout, "wide_samples")) reshape_wide_samples(read$data, plan)
               else reshape_wide_reps(read$data, plan)
@@ -1581,6 +1937,7 @@ import_sentences <- function(info, mapping = NULL) {
   if (isTRUE(info$skipped_lines > 0)) {
     out <- c(out, paste0("Skipped ", count_phrase(info$skipped_lines, "line"), " above the header row."))
   }
+  out <- c(out, info$number_notes, if (is.null(info$reshape)) unlist(info$column_notes[mapping$cfu], use.names = FALSE))
   hand <- identical(info$layout_how, "set by hand")
   if (!is.null(info$reshape)) {
     out <- c(out, paste0(info$reshape$text, if (hand) " Table layout is set by hand; set it to Detect automatically to let the app choose."
@@ -1614,6 +1971,8 @@ import_record <- function(info, mapping = NULL) {
     file = info$file %||% NA_character_,
     file_type = if (identical(info$source_kind, "excel")) "Excel workbook" else "delimited text",
     csv_dialect = info$csv_format %||% NA_character_,
+    decimal_mark = if (is.null(info$decimal_mark)) NA_character_
+                   else paste(ifelse(info$decimal_mark == ",", "comma", "point"), collapse = " and "),
     sheet = info$sheet %||% NA_character_,
     lines_skipped_above_header = as.integer(info$skipped_lines %||% 0L),
     table_layout = table_layout_label(info$layout),
@@ -1633,6 +1992,7 @@ import_record_lines <- function(rec) {
     paste0("File type:      ", rec$file_type,
            if (!is.na(rec$csv_dialect)) paste0(" (", rec$csv_dialect, ")") else "",
            if (!is.na(rec$sheet)) paste0(", sheet '", rec$sheet, "'") else ""),
+    if (!is.na(rec$decimal_mark %||% NA)) paste0("Decimal mark:   ", rec$decimal_mark) else NULL,
     paste0("Lines skipped:  ", rec$lines_skipped_above_header, " above the header row"),
     paste0("Table layout:   ", rec$table_layout, " (", rec$table_layout_choice, ")"),
     if (!is.na(rec$reshape)) paste0("Reshaped:       ", rec$reshape) else NULL,
@@ -1696,13 +2056,22 @@ model_formula <- function(dat) {
 # a set of two-sample t-tests is a legitimate standalone procedure, but a reader
 # who sees an ANOVA next to a star-annotated figure will assume protected
 # post-hoc testing unless told otherwise. So the table says which it is.
-pairwise_family_note <- function(stats_method) {
+# `stats_run` is effective_statistics(): Dunn's test leaves a panel of two groups
+# untested, and when every panel is one there is no Dunn's test to describe.
+pairwise_family_note <- function(stats_method, stats_run = NULL) {
+  if (identical(stats_method, "dunn") && identical(stats_run$ran, FALSE)) {
+    return(paste0("The Statistics tab reports no test: ", stats_run$note %||% "Dunn's test could not be run on these groups",
+                  ". Each row there says why."))
+  }
   switch(
     stats_method %||% "welch",
     "emmeans_tukey" = "The Statistics tab reports Tukey HSD contrasts from THIS model: a protected post-hoc family.",
     "emmeans_dunnett" = "The Statistics tab reports Dunnett contrasts against the control from THIS model: a protected post-hoc family.",
+    "emmeans_sidak" = "The Statistics tab reports Sidak-adjusted contrasts against the control from THIS model. Tukey HSD covers all pairs, so emmeans applied Sidak's correction to these comparisons instead.",
     "emmeans" = "The Statistics tab reports unadjusted emmeans contrasts from THIS model, corrected by the app's own multiple-comparison setting.",
     "wilcoxon" = "The Statistics tab reports pairwise Wilcoxon rank-sum tests, corrected across that family. They are the nonparametric partner of this omnibus test, not a Dunn post-hoc.",
+    "dunn" = "The Statistics tab reports Dunn's test, the rank-based post-hoc of a Kruskal-Wallis test. Its ranks are pooled within each panel, while the omnibus above ranks every group in the figure together, so the two do not share one ranking unless there is a single panel.",
+    "paired" = "The Statistics tab is an INDEPENDENT family of paired t-tests on matched replicates, not a post-hoc of this table, which does not use the matching. Its correction is applied across that family alone.",
     "The Statistics tab is an INDEPENDENT family of two-sample t-tests, not a post-hoc of this table. Its correction is applied across that family alone, and a non-significant omnibus does not gate it."
   )
 }
@@ -1718,7 +2087,7 @@ run_anova <- function(dat, stats_method = "welch") {
   # CPS-7: a rank-based pairwise family gets a rank-based omnibus. An F test
   # printed above a table of Wilcoxon tests describes a different procedure from
   # the one that produced the stars.
-  if (identical(stats_method, "wilcoxon")) {
+  if (isTRUE(stats_method %in% c("wilcoxon", "dunn"))) {
     terms <- c("sample", "concentration_label", "time_min")
     usable <- terms[vapply(terms, function(z) n_distinct(dat[[z]]) > 1, logical(1))]
     if (length(usable) == 0) return(tibble())
@@ -1853,8 +2222,13 @@ matched_pairs <- function(dat, group_col, level_a, level_b) {
 
 run_two_group_test <- function(dat, group_col, level_a, level_b, var_equal,
                                test_family = "t", paired = FALSE) {
-  a <- dat %>% filter(.data[[group_col]] == level_a) %>% pull(log10_cfu)
-  b <- dat %>% filter(.data[[group_col]] == level_b) %>% pull(log10_cfu)
+  # Plain indexing: this runs once per pair, and a dplyr filter each time was
+  # most of the cost of a large table.
+  group <- as.character(dat[[group_col]])
+  a <- dat$log10_cfu[which(group == level_a)]
+  b <- dat$log10_cfu[which(group == level_b)]
+
+  if (identical(test_family, "dunn")) return(run_dunn_test(dat, group_col, level_a, level_b))
 
   if (isTRUE(paired)) {
     mp <- matched_pairs(dat, group_col, level_a, level_b)
@@ -1962,15 +2336,55 @@ run_two_group_test <- function(dat, group_col, level_a, level_b, var_equal,
   )
 }
 
+# Dunn's test (Dunn 1964, Technometrics 6:241), the rank-based partner of a
+# Kruskal-Wallis omnibus. Ranks are taken over ALL groups of one panel together
+# and the variance is corrected for ties:
+#   z = (mean rank a - mean rank b) /
+#       sqrt((N(N+1)/12 - sum(t^3 - t)/(12(N-1))) (1/n_a + 1/n_b))
+# `pooled` is that panel. p is two-sided and unadjusted; the correction is the
+# app's own, as for the other tests.
+run_dunn_test <- function(pooled, group_col, level_a, level_b) {
+  v <- pooled$log10_cfu; g <- as.character(pooled[[group_col]])
+  keep <- is.finite(v) & !is.na(g); v <- v[keep]; g <- g[keep]
+  a <- v[g == level_a]; b <- v[g == level_b]
+  if (length(a) < 2 || length(b) < 2) {
+    return(empty_two_group_result(a, b, "Each group needs at least two replicates for a test."))
+  }
+  k <- length(unique(g))
+  if (k < 3) return(empty_two_group_result(a, b, DUNN_NEEDS_THREE))
+  rk <- rank(v); N <- length(v); ties <- as.numeric(table(v))
+  s2 <- (N * (N + 1) / 12 - sum(ties^3 - ties) / (12 * (N - 1))) * (1 / length(a) + 1 / length(b))
+  if (!is.finite(s2) || s2 <= 0) return(empty_two_group_result(a, b, "Every value is the same, so no rank test is defined."))
+  z <- (mean(rk[g == level_a]) - mean(rk[g == level_b])) / sqrt(s2)
+  tibble(
+    n_a = length(a), n_b = length(b),
+    p.value = 2 * stats::pnorm(-abs(z)), statistic = z, parameter = NA_real_,
+    paired = FALSE, n_matched = NA_integer_, d_z = NA_real_,
+    # The difference of the drawn means; a rank test defines no interval for it.
+    estimate = mean(a) - mean(b), conf.low = NA_real_, conf.high = NA_real_,
+    hedges_g = hedges_g(a, b), stderr = NA_real_,
+    message = paste0("Ranks pooled over the ", k, " groups of this panel; the p value is a normal approximation",
+                     if (min(length(a), length(b)) < 5) ", rough with fewer than five replicates per group: confirm one near 0.05 another way" else "", ".")
+  )
+}
+
+# The labels of one test's row, added as mutate() would add them but without its
+# cost, which with one call per pair was most of the time on a large table.
+label_test <- function(res, ...) {
+  labels <- list(...)
+  for (nm in names(labels)) res[[nm]] <- labels[[nm]]
+  res
+}
+
 run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, control_concentration, ttest_type,
                                   paired = FALSE) {
   var_equal <- identical(ttest_type, "student")
-  test_family <- if (identical(ttest_type, "wilcoxon")) "wilcoxon" else "t"
+  test_family <- if (isTRUE(ttest_type %in% c("wilcoxon", "dunn"))) ttest_type else "t"
   # Pairing is a t-test concept here; matched-pair ranks would be a signed rank
   # test, a different procedure, so the rank option stays unpaired.
   # NOTE the distinct name: `paired` is also a column in the result, and inside
   # mutate() the data mask would shadow the argument.
-  use_paired <- isTRUE(paired) && !identical(test_family, "wilcoxon")
+  use_paired <- isTRUE(paired) && identical(test_family, "t")
 
   # CPS-1: one value per biological replicate BEFORE anything is compared.
   # A survival frame is already at that unit and passes through untouched.
@@ -1987,12 +2401,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     sample_pairs <- utils::combn(levels(droplevels(dat$sample)), 2, simplify = FALSE)
     strata <- dat %>% distinct(concentration_label, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(concentration_label == strata$concentration_label[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$concentration_label == strata$concentration_label[i] & dat$time_min == strata$time_min[i]), ]
       bind_rows(lapply(seq_along(sample_pairs), function(k) {
         pair <- sample_pairs[[k]]
         res <- run_two_group_test(sub, "sample", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Sample/vector within treatment and time",
             contrast = paste(pair[1], "-", pair[2]),
             sample = NA_character_,
@@ -2010,12 +2423,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     time_pairs <- utils::combn(levels(droplevels(dat$time_min)), 2, simplify = FALSE)
     strata <- dat %>% distinct(sample, concentration_label)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], concentration_label == strata$concentration_label[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$concentration_label == strata$concentration_label[i]), ]
       bind_rows(lapply(seq_along(time_pairs), function(k) {
         pair <- time_pairs[[k]]
         res <- run_two_group_test(sub, "time_min", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Timepoints within sample/vector and treatment",
             contrast = paste(pair[1], "-", pair[2]),
             sample = as.character(strata$sample[i]),
@@ -2035,12 +2447,11 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     }
     strata <- dat %>% distinct(sample, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$time_min == strata$time_min[i]), ]
       test_levels <- setdiff(levels(droplevels(sub$concentration_label)), control_concentration)
       bind_rows(lapply(test_levels, function(lvl) {
         res <- run_two_group_test(sub, "concentration_label", lvl, control_concentration, var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "Treatment versus control within sample/vector and time",
             contrast = paste(lvl, "-", control_concentration),
             sample = as.character(strata$sample[i]),
@@ -2057,14 +2468,15 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
     if (n_distinct(dat$concentration_label) < 2) return(tibble(message = "Treatment comparison requires at least two treatment groups."))
     strata <- dat %>% distinct(sample, time_min)
     out <- bind_rows(lapply(seq_len(nrow(strata)), function(i) {
-      sub <- dat %>% filter(sample == strata$sample[i], time_min == strata$time_min[i])
+      sub <- dat[which(dat$sample == strata$sample[i] & dat$time_min == strata$time_min[i]), ]
       levs <- levels(droplevels(sub$concentration_label))
+      # A strain plated with one treatment has no pair to test; the others do.
+      if (length(levs) < 2) return(NULL)
       pairs <- combn(levs, 2, simplify = FALSE)
       bind_rows(lapply(seq_along(pairs), function(k) {
         pair <- pairs[[k]]
         res <- run_two_group_test(sub, "concentration_label", pair[1], pair[2], var_equal, test_family, use_paired)
-        res %>%
-          mutate(
+        label_test(res,
             comparison_family = "All treatment pairs within sample/vector and time",
             contrast = paste(pair[1], "-", pair[2]),
             sample = as.character(strata$sample[i]),
@@ -2077,6 +2489,9 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
           )
       }))
     }))
+    if (nrow(out) == 0) {
+      return(tibble(message = "No sample has two treatments at the same timepoint, so there is no treatment pair to test."))
+    }
   } else {
     return(tibble())
   }
@@ -2084,6 +2499,7 @@ run_groupwise_t_tests <- function(dat, comparison, p_adjust, adjustment_scope, c
   adjust_stats(out, p_adjust, adjustment_scope) %>%
     mutate(
       test = if (identical(test_family, "wilcoxon")) "Wilcoxon rank-sum on log10(CFU)"
+             else if (identical(test_family, "dunn")) "Dunn's test on log10(CFU)"
              else if (use_paired) "Paired t-test on log10(CFU), matched by replicate"
              else if (var_equal) "Student t-test on log10(CFU)"
              else "Welch t-test on log10(CFU)",
@@ -2217,6 +2633,37 @@ run_survival_stats <- function(surv, comparison, p_adjust, adjustment_scope,
     )
 }
 
+# The level pairs a comparison forms, in the order run_groupwise_t_tests()
+# numbers them.
+contrast_pairs <- function(lv, comparison, control = NULL) {
+  if (identical(comparison, "concentration_vs_control")) {
+    lv <- setdiff(lv, control)
+    return(data.frame(numerator = lv, denominator = rep(as.character(control), length(lv)),
+                      stringsAsFactors = FALSE))
+  }
+  m <- utils::combn(lv, 2)
+  data.frame(numerator = m[1, ], denominator = m[2, ], stringsAsFactors = FALSE)
+}
+
+# Row of `pair_tbl` each emmeans contrast is. A full grid lists every pair, in
+# this order, within every `by` group. When emmeans finds a nested design it
+# lists fewer, so those rows are matched on the names emmeans may have written.
+match_contrast_rows <- function(contrast, by_frame, pair_tbl, var) {
+  np <- nrow(pair_tbl)
+  n_by <- if (ncol(by_frame) == 0) 1L else nrow(distinct(by_frame))
+  if (length(contrast) == np * n_by) {
+    grp <- if (ncol(by_frame) == 0) rep(1L, length(contrast)) else do.call(paste, c(lapply(by_frame, as.character), sep = "\r"))
+    return(as.integer(stats::ave(seq_along(contrast), grp, FUN = seq_along)))
+  }
+  forms <- function(x) c(x, paste0("(", x, ")"), paste0(var, x), paste0("(", var, x, ")"))
+  vapply(as.character(contrast), function(ct) {
+    hit <- which(vapply(seq_len(np), function(i) {
+      ct %in% as.vector(outer(forms(pair_tbl$numerator[i]), forms(pair_tbl$denominator[i]), paste, sep = " - "))
+    }, logical(1)))
+    if (length(hit) == 1) hit else NA_integer_
+  }, integer(1), USE.NAMES = FALSE)
+}
+
 run_contrast <- function(dat, comparison, p_adjust, control_concentration,
                          adjustment_scope = "global", emm_adjust = "none") {
   # CPS-1: the linear model is fitted to one row per biological replicate, not
@@ -2259,8 +2706,9 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
   used_by_vars <- by_candidates[vapply(by_candidates,
                                        function(z) n_distinct(dat[[z]]) > 1, logical(1))]
 
+  con <- NULL
   result <- tryCatch({
-    if (comparison == "sample") {
+    con <- if (comparison == "sample") {
       by_vars <- c("concentration_label", "time_min")
       by_vars <- by_vars[vapply(by_vars, function(z) n_distinct(dat[[z]]) > 1, logical(1))]
       spec <- if (length(by_vars) > 0) {
@@ -2303,13 +2751,60 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
       }
       pairs(emmeans(fit, spec), adjust = emm_adjust)
     }
+    con
   }, error = function(e) {
     tibble(message = conditionMessage(e))
   })
 
+  # Tukey's distribution is that of ALL pairs. Asked for it on comparisons with a
+  # control, emmeans applies Sidak's correction instead and says so on the R
+  # console only. `emm_ran` is the adjustment in its own summary; it names none
+  # when a panel has a single contrast, where there is no family to adjust for.
+  # A model or control that failed left its message in `result` instead.
+  if (is.null(con)) return(result)
+  result <- suppressMessages(summary(result))
+  mesg <- grep("P value adjustment", attr(result, "mesg"), value = TRUE)
+  emm_ran <- if (length(mesg) > 0) sub("^.*adjustment: ([A-Za-z]+) method.*$", "\\1", mesg[1]) else emm_adjust
+  sidak_note <- if (identical(emm_adjust, "tukey") && identical(emm_ran, "sidak")) paste(
+    "Tukey HSD covers all pairs, so Sidak's correction was applied to these comparisons with the control.",
+    "Choose Dunnett for the usual procedure against a control, or All treatment pairs for Tukey HSD.") else NA_character_
+
   out <- as_tibble(as.data.frame(result))
   if (nrow(out) == 0) return(out)
   if (!"p.value" %in% names(out)) return(out)
+
+  # Which two levels each row compares, as columns. emmeans writes a numeric
+  # dose as "concentration_label50" and parenthesises some names, so reading the
+  # levels back out of `contrast` lost every Dunnett star on a numeric-dose
+  # figure and broke on any name containing " - ".
+  main_var <- switch(comparison, sample = "sample", time = "time_min", "concentration_label")
+  pair_tbl <- contrast_pairs(levels(droplevels(dat[[main_var]])), comparison, control_concentration)
+  idx <- match_contrast_rows(out$contrast, out[intersect(used_by_vars, names(out))], pair_tbl, main_var)
+  out$numerator <- pair_tbl$numerator[idx]
+  out$denominator <- pair_tbl$denominator[idx]
+  # Same meaning as in run_groupwise_t_tests: rank 1 is the pair the figure
+  # marks when there is more than one. Against a control every row is marked.
+  out$pair_rank <- if (identical(comparison, "concentration_vs_control")) 1L else idx
+  out$contrast <- ifelse(is.na(idx), as.character(out$contrast),
+                         paste(out$numerator, "-", out$denominator))
+
+  # The interval of the same contrasts under the same adjustment, in the same
+  # row order, and the replicates behind each side. Hedges' g is left out: these
+  # contrasts share one residual variance, which is not its denominator.
+  ci <- tryCatch(suppressMessages(as.data.frame(stats::confint(con, level = 0.95, adjust = emm_adjust))), error = function(e) NULL)
+  lims <- if (is.null(ci) || nrow(ci) != nrow(out)) NULL else
+    ci[intersect(c("lower.CL", "asymp.LCL", "upper.CL", "asymp.UCL"), names(ci))]
+  has_ci <- !is.null(lims) && ncol(lims) == 2
+  out$conf.low <- if (has_ci) as.numeric(lims[[1]]) else NA_real_
+  out$conf.high <- if (has_ci) as.numeric(lims[[2]]) else NA_real_
+  count_side <- function(level) vapply(seq_len(nrow(out)), function(i) {
+    if (is.na(level[i])) return(NA_integer_)
+    hit <- as.character(dat[[main_var]]) == level[i]
+    for (v in intersect(used_by_vars, names(out))) hit <- hit & as.character(dat[[v]]) == as.character(out[[v]][i])
+    sum(hit, na.rm = TRUE)
+  }, integer(1))
+  out$n_a <- count_side(out$numerator)
+  out$n_b <- count_side(out$denominator)
 
   # The `by` variables ARE the panels: one comparison family per combination.
   panel_vars <- intersect(used_by_vars, names(out))
@@ -2333,16 +2828,23 @@ run_contrast <- function(dat, comparison, p_adjust, control_concentration,
     mutate(
       test = paste0(
         "Linear model + emmeans on log10(CFU)",
-        switch(emm_adjust,
+        switch(emm_ran,
                "tukey" = ", Tukey HSD across all pairs within each panel",
                "dunnettx" = ", Dunnett versus the control within each panel",
+               "sidak" = ", Sidak-adjusted comparisons with the control within each panel",
                "")
       ),
       unit_of_replication = unit,
-      emmeans_adjust = emm_adjust,
+      emmeans_adjust = emm_ran,
       estimate_log10_difference = estimate,
       fold_change = 10^estimate,
-      message = if (is.na(dunnett_note)) NA_character_ else dunnett_note
+      message = if (!is.na(dunnett_note)) dunnett_note else sidak_note,
+      fold_change_low = 10^conf.low,
+      fold_change_high = 10^conf.high,
+      # A Tukey, Dunnett or Sidak interval covers its whole panel at once; the plain
+      # emmeans interval, like the t-test ones, covers one comparison.
+      interval = if (emm_adjusted) "95% CI, simultaneous within each panel" else "95% CI, one comparison at a time",
+      hedges_g = NA_real_
     )
 }
 
@@ -2411,11 +2913,11 @@ survival_scale_labeller <- function(surv_scale) {
     # format() pads a vector to a common width, so each tick is formatted alone.
     "fold" = function(x) vapply(x, function(v) {
       if (!is.finite(v)) return("")
-      paste0(format(10^v, drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "x")
+      paste0(format(signif(10^v, 3), drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "x")
     }, character(1)),
     "percent" = function(x) vapply(x, function(v) {
       if (!is.finite(v)) return("")
-      paste0(format(100 * 10^v, drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "%")
+      paste0(format(signif(100 * 10^v, 3), drop0trailing = TRUE, scientific = FALSE, trim = TRUE), "%")
     }, character(1)),
     waiver()
   )
@@ -2642,6 +3144,80 @@ plot_summary <- function(dat, plot_mode, y_mode, error_type, clamp_zero = TRUE) 
   out
 }
 
+# ---------------------------------------------------------------------------
+# What a bar and its error bar summarise
+# ---------------------------------------------------------------------------
+# The tests have used one value per biological replicate since 0.2.0, but the
+# bars, the error bars and the Summary tab still counted plates, beside a
+# caption that quotes n in biological replicates. Three cultures plated four
+# times each drew a 95% CI of half-width 0.10 log10 where three cultures give
+# 0.44. Both summaries now start from the frame the tests start from.
+#
+# Returned untouched when there is nothing to average (one row per replicate, no
+# replicate column, or a survival frame, which is already one row per pair), so
+# those figures and tables keep every last digit.
+summary_units <- function(dat) {
+  if (!has_biological_replicates(dat) || is_survival_frame(dat)) return(dat)
+  cell <- paste(dat$sample, dat$concentration_label, dat$time_min, dat$bio_replicate, sep = "\r")
+  if (!anyNA(dat$bio_replicate) && !any(duplicated(cell))) return(dat)
+  aggregate_biological_replicates(dat)
+}
+
+# Wells behind each summary row: how many were averaged, and how many of those
+# sat at the limit of detection (the aggregated frame can only count cultures).
+well_counts <- function(dat, by) {
+  if (!"lod_substituted" %in% names(dat)) dat$lod_substituted <- FALSE
+  dat %>%
+    filter(!is.na(bio_replicate)) %>%
+    group_by(across(all_of(by))) %>%
+    summarize(n_wells = dplyr::n(), n_lod_wells = sum(lod_substituted, na.rm = TRUE), .groups = "drop")
+}
+
+# plot_summary() at the unit of replication, plus n_wells when plates were
+# averaged, so the caption can still say how many measurements went in.
+figure_summary <- function(dat, plot_mode, y_mode, error_type, clamp_zero = TRUE) {
+  units <- summary_units(dat)
+  out <- plot_summary(units, plot_mode, y_mode, error_type, clamp_zero = clamp_zero)
+  if (identical(units, dat)) return(out)
+  by <- intersect(c("concentration_label", "sample", "time_min"), names(out))
+  out %>%
+    left_join(well_counts(dat, by), by = by) %>%
+    mutate(n_lod_substituted = n_lod_wells) %>%
+    select(-n_lod_wells)
+}
+
+# The Summary tab and summary.csv, at the same unit as the figure.
+table_summary <- function(dat) {
+  if (is_survival_frame(dat)) return(summary_survival(dat))
+  units <- summary_units(dat)
+  out <- summary_cfu(units)
+  if (identical(units, dat)) return(out)
+  by <- c("sample", "concentration_label", "time_min")
+  out %>%
+    left_join(well_counts(dat, by), by = by) %>%
+    mutate(n_lod_substituted = n_lod_wells) %>%
+    select(-n_lod_wells) %>%
+    rename(n_technical_measurements = n_wells) %>%
+    relocate(n_technical_measurements, .after = n_biological_replicates)
+}
+
+# Where a click falls within the area of ALL panels, 0-1 from the left and from
+# the bottom, which is what legend.position.inside means. A plot click reports
+# the clicked panel only, so in a figure of three timepoints a click in the last
+# panel used to put the legend in the middle one. Facets are one row of equal
+# panels `gap` pixels apart; `panel` is which one was clicked. NULL if the click
+# carries no geometry.
+click_in_panels <- function(click, panel = 1, n_panels = 1, gap = 0) {
+  rng <- click$range; at <- click$coords_img
+  if (is.null(rng) || is.null(at)) return(NULL)
+  w <- rng$right - rng$left; h <- rng$bottom - rng$top
+  if (!is.finite(w) || !is.finite(h) || w <= 0 || h <= 0) return(NULL)
+  left <- rng$left - (panel - 1) * (w + gap)
+  clamp <- function(v) max(0, min(1, v))
+  list(x = clamp((at$x - left) / (n_panels * w + (n_panels - 1) * gap)),
+       y = clamp((rng$bottom - at$y) / h))
+}
+
 # Stable identity for one statistic label, so a nudge the user applies by
 # dragging survives a re-render, a filter change and a preset round-trip.
 annotation_key <- function(ann) {
@@ -2747,49 +3323,98 @@ annotation_data <- function(stats, sumdat, comparison, plot_mode, label_kind, sh
     if (length(v) > 0) max(v) else NA_real_
   }
 
+  # What separates the bars at one x position: the sample, or in the one-sample
+  # figure the timepoint. ggplot shares the dodge width among the bars PRESENT at
+  # that position in that facet, so a cell with no data moves its neighbours.
+  dodge_var <- switch(plot_mode, combined = "sample", survival = "sample", sample_both = "time_min", NULL)
+  if (!is.null(dodge_var) && !dodge_var %in% names(sumdat)) dodge_var <- NULL
+  facet_var <- if (identical(plot_mode, "combined") && "time_min" %in% names(sumdat)) "time_min" else NULL
+  bars <- sumdat %>%
+    mutate(bar_top = {
+      # An interval top per bar, or the mean of a bar that has no interval.
+      ifelse(is.finite(ymax), ymax, mean_y)
+    }) %>%
+    group_by(across(all_of(c("concentration_label", facet_var)))) %>%
+    mutate(
+      bar_slot = if (is.null(dodge_var)) 1L else rank(as.integer(.data[[dodge_var]]), ties.method = "first"),
+      bar_offset = if (is.null(dodge_var)) 0 else (bar_slot - (dplyr::n() + 1) / 2) * (dodge_width / dplyr::n())
+    ) %>%
+    ungroup()
+
+  # One label over one bar: its x is the bar's own dodged centre, its y the top
+  # of that bar, and its facet the bar's facet. `over` names, per statistic, the
+  # treatment, sample and timepoint of the bar. A column the statistics do not
+  # carry (emmeans drops a factor with one level) is matched only when the
+  # figure has a single level of it. A label with no bar to sit on is dropped.
+  place_over_bars <- function(stats, over) {
+    pick <- vapply(seq_len(nrow(stats)), function(i) {
+      hit <- rep(TRUE, nrow(bars))
+      for (v in intersect(names(over), names(bars))) {
+        want <- as.character(over[[v]][i])
+        if (!is.na(want)) hit <- hit & as.character(bars[[v]]) == want
+        else if (n_distinct(bars[[v]]) > 1) return(NA_integer_)
+      }
+      if (sum(hit) == 1) which(hit) else NA_integer_
+    }, integer(1))
+    stats <- stats[!is.na(pick), , drop = FALSE]
+    pick <- pick[!is.na(pick)]
+    if (nrow(stats) == 0) return(tibble())
+    stats$concentration_label <- bars$concentration_label[pick]
+    stats$y <- bars$bar_top[pick] + pad
+    stats$x <- stats$concentration_label
+    stats$dodge_offset <- bars$bar_offset[pick]
+    if (!is.null(facet_var)) stats$time_min <- as.character(bars$time_min[pick])
+    stats
+  }
+  # A statistic's own column, or NA for every row where it has none.
+  own <- function(v) if (v %in% names(stats)) as.character(stats[[v]]) else rep(NA_character_, nrow(stats))
+
   if (comparison == "survival_vs_zero") {
-    # One test per bar, so the labels have to be dodged the same way the bars
-    # are or every sample's star lands on the same x.
-    lv <- levels(droplevels(sumdat$sample))
-    k <- max(length(lv), 1)
-    yref <- sumdat %>%
-      group_by(concentration_label, sample) %>%
-      summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
-    out <- stats %>%
-      mutate(sample = factor(as.character(sample), levels = lv)) %>%
-      left_join(yref, by = c("concentration_label", "sample")) %>%
-      mutate(
-        x = concentration_label,
-        dodge_offset = if (k > 1) (match(as.character(sample), lv) - (k + 1) / 2) * (dodge_width / k) else 0
-      )
+    out <- place_over_bars(stats, list(concentration_label = own("concentration_label"), sample = own("sample")))
   } else if (comparison == "sample") {
-    # A survival summary is collapsed over time, so it has no time_min column to
-    # group by. Key on whatever both frames actually carry.
+    # Between two bars, so centred over the group. A survival summary is
+    # collapsed over time, so it has no time_min column to group by. Key on
+    # whatever both frames actually carry.
     grp <- intersect(c("concentration_label", "time_min"),
                      intersect(names(sumdat), names(stats)))
+    if (!"concentration_label" %in% names(stats)) {
+      # emmeans drops a treatment with one level; the figure still has it.
+      only <- unique(as.character(sumdat$concentration_label))
+      if (length(only) != 1) return(tibble())
+      stats$concentration_label <- factor(only, levels = levels(sumdat$concentration_label))
+      grp <- c("concentration_label", grp)
+    }
     if (length(grp) == 0) return(tibble())
     yref <- sumdat %>%
       group_by(across(all_of(grp))) %>%
       summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
     out <- stats %>% left_join(yref, by = grp) %>%
       mutate(x = concentration_label)
+  } else if (comparison == "time" && identical(plot_mode, "combined")) {
+    # The two timepoints are in two facets, so there is no "between" to centre
+    # on: the label sits over the sample's own bar at the later timepoint, and
+    # the caption says what that bar is compared with.
+    out <- place_over_bars(stats, list(concentration_label = own("concentration_label"),
+                                       sample = own("sample"), time_min = own("denominator")))
   } else if (comparison == "time") {
+    if (!"concentration_label" %in% names(stats)) {
+      only <- unique(as.character(sumdat$concentration_label))
+      if (length(only) != 1) return(tibble())
+      stats$concentration_label <- factor(only, levels = levels(sumdat$concentration_label))
+    }
     yref <- sumdat %>%
       group_by(concentration_label) %>%
       summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
     out <- stats %>% left_join(yref, by = "concentration_label") %>%
       mutate(x = concentration_label)
   } else if (comparison == "concentration_vs_control") {
-    stats <- stats %>%
-      mutate(concentration_label = sub(" - .*", "", contrast))
-    yref <- sumdat %>%
-      group_by(concentration_label) %>%
-      summarize(y = safe_top(ymax, mean_y) + pad, .groups = "drop")
-    out <- stats %>% left_join(yref, by = "concentration_label") %>%
-      mutate(x = concentration_label)
+    out <- place_over_bars(stats, list(
+      concentration_label = if ("numerator" %in% names(stats)) own("numerator") else sub(" - .*", "", own("contrast")),
+      sample = own("sample"), time_min = own("time_min")))
   } else {
     return(tibble())
   }
+  if (nrow(out) == 0) return(tibble())
 
   # A numeric copy of the discrete x position. geom_text can be nudged
   # continuously along it, which a factor level cannot be, and it is what the
@@ -2797,7 +3422,10 @@ annotation_data <- function(stats, sumdat, comparison, plot_mode, label_kind, sh
   x_levels <- levels(sumdat$concentration_label)
   out %>% mutate(
     x_pos = match(as.character(x), x_levels) + (if ("dodge_offset" %in% names(out)) dodge_offset else 0)
-  )
+  ) %>%
+    # A label with nowhere to go must not reach the figure, where one missing
+    # position would open a panel headed NA.
+    filter(is.finite(x_pos), is.finite(y))
 }
 
 plot_group_cols <- function(plot_mode) {
@@ -2861,13 +3489,23 @@ bar_keys <- function(dat, plot_mode) {
   do.call(paste, c(parts, list(sep = " · ")))
 }
 
-# Input id for one bar's colour picker. make.names keeps the id valid for any
-# sample or treatment label the user's CSV happens to contain.
-bar_color_input_id <- function(key) paste0("barcol_", make.names(key))
+# A name as part of an input id. make.names keeps the id valid for any label
+# the user's CSV happens to contain, but it is not one to one: "MG1655+",
+# "MG1655-" and "MG1655 " all become "MG1655.", so the +/- strains shared one
+# picker. When make.names had to change the name, its bytes are appended.
+input_id_name <- function(name) {
+  name <- as.character(name)
+  safe <- make.names(name)
+  bytes <- vapply(name, function(n) paste(charToRaw(enc2utf8(n)), collapse = ""), character(1), USE.NAMES = FALSE)
+  ifelse(safe == name, safe, paste0(safe, "_x", bytes))
+}
+
+# Input id for one bar's colour picker.
+bar_color_input_id <- function(key) paste0("barcol_", input_id_name(key))
 
 # Input ids of the per-name sample and timepoint colour pickers.
-sample_colour_input_id <- function(name) paste0("samplecol_", make.names(name))
-time_colour_input_id <- function(name) paste0("timecol_", make.names(name))
+sample_colour_input_id <- function(name) paste0("samplecol_", input_id_name(name))
+time_colour_input_id <- function(name) paste0("timecol_", input_id_name(name))
 colour_input_id <- function(kind, name) {
   if (identical(kind, "times")) time_colour_input_id(name) else sample_colour_input_id(name)
 }
@@ -2945,7 +3583,8 @@ figure_key_mapping <- function(dat, sumdat, plot_mode, input, bar_palette = NULL
 }
 
 make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input, bar_palette = NULL,
-                          key_on_figure = NULL, sample_palette = NULL, time_palette = NULL) {
+                          key_on_figure = NULL, sample_palette = NULL, time_palette = NULL,
+                          stats_run = NULL) {
   # Style settings, defaulted individually. The app always supplies these from
   # its UI, but the exported script hands over a plain list a user may edit by
   # hand, and a missing numeric reaches theme_classic(base_size = NULL) and
@@ -3011,6 +3650,17 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   if (identical(input$comparison, "none") && isTRUE(input$hide_subtitle_no_stats)) {
     subtitle_text <- NULL
   }
+  # What ran (effective_statistics). An exported script carries it in settings;
+  # without it the caption falls back on the settings the user chose.
+  stats_run <- stats_run %||% input$stats_run
+  # The Publication preset's default is the same sentence without "ns".
+  no_ns <- sub("ns, ", "", DEFAULT_SUBTITLE, fixed = TRUE)
+  if (!is.null(stats_run) && isTRUE(subtitle_text %in% c(DEFAULT_SUBTITLE, no_ns))) {
+    marked <- !identical(input$comparison %||% "auto", "concentration_all")
+    without_ns <- identical(subtitle_text, no_ns)
+    subtitle_text <- default_subtitle_for(stats_run, marks_shown = marked)
+    if (without_ns && !is.null(subtitle_text)) subtitle_text <- sub("ns, ", "", subtitle_text, fixed = TRUE)
+  }
   plot_theme <- input$plot_theme %||% "classic"
   axis_col <- input$axis_color %||% "grey15"
   grid_col <- input$grid_color %||% "grey87"
@@ -3059,11 +3709,17 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
   bio_ns <- if ("n_bio" %in% names(sumdat)) sumdat$n_bio else rep(NA_integer_, nrow(sumdat))
   have_bio <- length(bio_ns) > 0 && any(!is.na(bio_ns))
   group_ns <- if (have_bio) bio_ns[is.finite(bio_ns)] else sumdat$n[is.finite(sumdat$n)]
-  wells_per_group <- sumdat$n[is.finite(sumdat$n)]
+  # n_wells is there when plates were averaged into replicates for the bars; a
+  # summary taken straight from the plates counts them in n.
+  wells <- if ("n_wells" %in% names(sumdat)) sumdat$n_wells else sumdat$n
+  wells_per_group <- wells[is.finite(wells)]
   n_is_constant <- length(group_ns) > 0 && length(unique(group_ns)) == 1
   # The n row under the axis must show the same unit the caption quotes.
   sumdat$n_label <- if (have_bio) sumdat$n_bio else sumdat$n
   draw_n_labels <- isTRUE(input$show_n_labels) && length(group_ns) > 0 && !n_is_constant
+  # The n row stands in the space kept above the axis title. A figure with no axis
+  # title keeps that space with an empty one, or the row prints over the caption.
+  if (draw_n_labels && is.null(x_title) && !identical(input$bar_orientation, "horizontal")) x_title <- ""
 
   # The n row is drawn outside the panel, so it has to be placed past whatever
   # vertical space the tick labels take -- which grows with the label angle.
@@ -3100,8 +3756,21 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       n_caption, " (",
       if (length(unique(wells_per_group)) == 1) wells_per_group[1]
       else paste0(min(wells_per_group), "-", max(wells_per_group)),
-      " technical measurements, averaged on the log10 scale before testing)"
+      " technical measurements, averaged on the log10 scale ",
+      if ("n_wells" %in% names(sumdat)) "for the bars, the error bars and the tests" else "before testing",
+      if ("n_wells" %in% names(sumdat) && isTRUE(input$show_points)) "; each point is one measurement",
+      ")"
     )
+  }
+  # A well that does not name its biological replicate is in no bar, no error
+  # bar and no test, but it is still drawn as a point.
+  n_unlabelled <- if (have_bio && "n_wells" %in% names(sumdat) && "bio_replicate" %in% names(dat)) {
+    sum(is.na(dat$bio_replicate) | !nzchar(dat$bio_replicate))
+  } else 0
+  if (n_unlabelled > 0) {
+    n_caption <- paste0(n_caption, "; ", n_unlabelled,
+                        " measurement(s) with no biological replicate label are in no bar, error bar or test",
+                        if (isTRUE(input$show_points)) ", only among the points")
   }
 
   # Auto methods caption: names error-bar type, replicate n, and (when stats are
@@ -3117,7 +3786,8 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
     lod_caption <- if ("lod_substituted" %in% names(dat) &&
                        any(dat$lod_substituted, na.rm = TRUE)) {
       paste0(sum(dat$lod_substituted, na.rm = TRUE),
-             " well(s) were at or below the limit of detection and were censored at it")
+             " well(s) were at or below the limit of detection and were ",
+             if (identical(input$lod_rule, "half")) "set to half of it" else "censored at it")
     } else NULL
     caption_parts <- c(error_type_caption(error_type, variation_display, y_mode, is_survival),
                        survival_caption, n_caption, lod_caption)
@@ -3133,26 +3803,46 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
       !(identical(resolved_cmp, "time") && is_survival) &&
       !(identical(resolved_cmp, "time") && no_time) &&
       !(resolved_cmp %in% c("concentration_vs_control", "concentration_all") && no_treatment)
+    if (stats_ran && !is.null(stats_run) && !isTRUE(stats_run$ran)) {
+      stats_ran <- FALSE
+      caption_parts <- c(caption_parts, if (is.null(stats_run$note)) "no statistical test could be run on these groups"
+                                        else paste0("no statistical test was run: ", stats_run$note))
+    }
     if (stats_ran) {
+      ran_method <- stats_run$stats_method %||% input$stats_method
+      ran_adjust <- stats_run$p_adjust %||% input$p_adjust
       # A paired between-construct test rests on a claim the data cannot prove,
       # so the figure has to state that the claim was made.
+      # The rank tests ignore the claim and stay unpaired.
       if (is_survival && isTRUE(input$surv_match_replicates) &&
+          !isTRUE(ran_method %in% c("wilcoxon", "dunn")) &&
           !identical(resolved_cmp, "survival_vs_zero")) {
         caption_parts <- c(caption_parts,
           "replicates treated as matched across groups, so the comparison is paired")
       }
       caption_parts <- c(caption_parts, if (identical(resolved_cmp, "survival_vs_zero") && is_survival) {
         paste0("one-sample t-test of the log10 survival ratio against no change; ",
-               sub("^.*; ", "", stats_caption(input$stats_method, input$p_adjust)))
+               sub("^.*; ", "", stats_caption(ran_method, ran_adjust)))
+      } else if (is_survival && !is.null(stats_run)) {
+        sub("on log10(CFU)", "on the log10 survival ratio", stats_caption(ran_method, ran_adjust), fixed = TRUE)
       } else {
-        stats_caption(input$stats_method, input$p_adjust)
-      })
+        stats_caption(ran_method, ran_adjust)
+      }, stats_run$note)
       # When more pairs were tested than the plot can annotate, the figure must
       # say which pair its stars refer to.
       if (identical(resolved_cmp, "sample") && nlevels(droplevels(dat$sample)) > 2) {
         lv <- levels(droplevels(dat$sample))
         caption_parts <- c(caption_parts, paste0(
           "plot annotates ", lv[1], " vs ", lv[2], " only; all sample pairs are in the Statistics tab"))
+      }
+      if (identical(resolved_cmp, "concentration_all")) {
+        caption_parts <- c(caption_parts,
+          "no treatment pair is marked on the plot; every pair is in the Statistics tab")
+      }
+      if (identical(resolved_cmp, "time") && identical(plot_mode, "combined")) {
+        lv <- levels(droplevels(dat$time_min))
+        if (length(lv) >= 2) caption_parts <- c(caption_parts, paste0(
+          "each label sits over the ", lv[2], " bar and compares it with the same sample and treatment at ", lv[1]))
       }
       if (identical(resolved_cmp, "time") && nlevels(droplevels(dat$time_min)) > 2) {
         lv <- levels(droplevels(dat$time_min))
@@ -3538,7 +4228,7 @@ make_cfu_plot <- function(dat, sumdat, ann, plot_mode, y_mode, error_type, input
 }
 
 make_reveal_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, step = NULL, bar_palette = NULL,
-                             sample_palette = NULL, time_palette = NULL) {
+                             sample_palette = NULL, time_palette = NULL, stats_run = NULL) {
   reveal <- reveal_data(dat, sumdat, plot_mode)
   if (!is.null(step)) {
     step <- max(1, min(step, nrow(reveal$groups)))
@@ -3556,12 +4246,13 @@ make_reveal_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, 
     input = input,
     bar_palette = bar_palette,
     sample_palette = sample_palette,
-    time_palette = time_palette
+    time_palette = time_palette,
+    stats_run = stats_run
   )
 }
 
 make_animated_cfu_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, input, bar_palette = NULL,
-                                   sample_palette = NULL, time_palette = NULL) {
+                                   sample_palette = NULL, time_palette = NULL, stats_run = NULL) {
   validate(need(requireNamespace("gganimate", quietly = TRUE), "Package gganimate is required for GIF export."))
   validate(need(requireNamespace("gifski", quietly = TRUE), "Package gifski is required for GIF export."))
 
@@ -3582,7 +4273,8 @@ make_animated_cfu_plot <- function(dat, sumdat, plot_mode, y_mode, error_type, i
     input = input,
     bar_palette = bar_palette,
     sample_palette = sample_palette,
-    time_palette = time_palette
+    time_palette = time_palette,
+    stats_run = stats_run
   ) +
     gganimate::transition_manual(frame) +
     labs(caption = "Reveal step {current_frame}")
@@ -3681,6 +4373,17 @@ legend_text_starter <- function(key_map) {
   out
 }
 
+# What a screen reader says for the preview.
+figure_alt_text <- function(title, key_text) {
+  title <- trimws(title %||% "")
+  trimws(paste0("CFU figure", if (nzchar(title)) paste0(": ", title), ". ", key_text))
+}
+
+# One collapsible group of the sidebar.
+sidebar_section <- function(title, ..., open = FALSE) {
+  tags$details(class = "side-section", open = if (open) NA else NULL, tags$summary(title), ...)
+}
+
 ui <- fluidPage(
   tags$head(tags$style(HTML("
     body {
@@ -3747,8 +4450,8 @@ ui <- fluidPage(
       justify-content: space-between;
       gap: 28px;
       align-items: center;
-      margin: 18px 0 18px;
-      padding: 28px 32px;
+      margin: 10px 0 12px;
+      padding: 12px 20px;
       background:
         linear-gradient(135deg, rgba(255, 255, 255, 0.98), rgba(236, 246, 243, 0.94)),
         linear-gradient(90deg, rgba(80, 126, 132, 0.08), rgba(198, 90, 82, 0.08));
@@ -3777,7 +4480,7 @@ ui <- fluidPage(
     .app-title {
       margin: 0 0 8px;
       color: #132f36;
-      font-size: 34px;
+      font-size: 24px;
       line-height: 1.12;
       font-weight: 800;
       letter-spacing: 0;
@@ -3785,8 +4488,8 @@ ui <- fluidPage(
     .app-subtitle {
       max-width: 760px;
       color: #415d61;
-      margin: 0 0 15px;
-      font-size: 15px;
+      margin: 0 0 8px;
+      font-size: 14px;
       line-height: 1.5;
     }
     .hero-badges {
@@ -3823,6 +4526,7 @@ ui <- fluidPage(
     .badge-dot.red { background: #d66b63; box-shadow: 0 0 0 3px rgba(214, 107, 99, 0.16); }
     .badge-dot.blue { background: #4c78a8; box-shadow: 0 0 0 3px rgba(76, 120, 168, 0.16); }
     .petri-stage {
+      zoom: 0.5;
       width: 230px;
       min-width: 230px;
       display: flex;
@@ -3913,8 +4617,8 @@ ui <- fluidPage(
     .metric-card {
       position: relative;
       overflow: hidden;
-      min-height: 88px;
-      padding: 13px 14px;
+      min-height: 0;
+      padding: 4px 12px;
       background: #ffffff;
       border: 1px solid rgba(42, 73, 77, 0.10);
       border-radius: 8px;
@@ -3931,15 +4635,15 @@ ui <- fluidPage(
       background: radial-gradient(circle, rgba(106, 166, 161, 0.18), transparent 66%);
     }
     .metric-value {
-      display: block;
+      display: inline-block;
+      margin-right: 6px;
       color: #14363d;
-      font-size: 25px;
+      font-size: 20px;
       line-height: 1.1;
       font-weight: 800;
     }
     .metric-label {
-      display: block;
-      margin-top: 4px;
+      display: inline-block;
       color: #607579;
       font-size: 12px;
       font-weight: 700;
@@ -3948,7 +4652,7 @@ ui <- fluidPage(
     }
     .metric-note {
       display: block;
-      margin-top: 6px;
+      margin-top: 0;
       color: #597071;
       font-size: 12px;
     }
@@ -4089,10 +4793,35 @@ ui <- fluidPage(
       font-size: 12px;
       line-height: 1.42;
     }
+    .side-section { border-top: 1px solid rgba(42, 73, 77, 0.14); padding: 2px 0; }
+    .side-section > summary {
+      display: list-item;
+      cursor: pointer;
+      padding: 9px 2px;
+      color: #17383f;
+      font-size: 14px;
+      font-weight: 800;
+    }
+    .side-section > summary:focus-visible { outline: 3px solid rgba(106, 166, 161, 0.6); }
+    .side-section[open] { padding-bottom: 12px; }
+    .jump-to-figure { display: none; }
+    /* The figure stays in view while the settings beside it are scrolled. */
+    @media (min-width: 768px) {
+      .col-sm-8[role=main] { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; }
+    }
+    @media (max-width: 767px) {
+      .jump-to-figure {
+        display: block; position: sticky; top: 0; z-index: 5; margin: 0 0 8px; padding: 9px 12px;
+        border-radius: 6px; background: #22474f; color: #ffffff; font-weight: 700; text-align: center;
+      }
+    }
     .copy-status { color: #36613a; display: inline-block; margin-left: 8px; min-height: 20px; }
     .qc-ok { color: #2e6b35; font-weight: 600; }
-    /* The preview canvas is the true export geometry, so it must not be
-       stretched to the container width -- it scrolls instead. */
+    /* The preview is drawn at the true export geometry and then shown fitted to
+       the frame, so the whole figure is in view; .actual-size shows it 1:1 and
+       scrolls. It is never enlarged. */
+    .preview-frame:not(.actual-size) .shiny-plot-output { width: fit-content !important; max-width: 100%; }
+    .preview-frame:not(.actual-size) .shiny-plot-output img { max-width: 100%; height: auto; display: block; }
     .preview-frame {
       overflow: auto;
       background:
@@ -4123,7 +4852,7 @@ ui <- fluidPage(
     }
     .canvas-bar .shiny-input-radiogroup { margin-bottom: 0; }
     .canvas-bar label { margin-bottom: 0; }
-    .canvas-hint { color: #536b6f; font-size: 12px; flex: 1 1 260px; }
+    .canvas-hint { color: #536b6f; font-size: 12px; flex: 1 1 150px; }
     .canvas-reset { margin-left: auto; }
     .bundle-row {
       display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
@@ -4154,7 +4883,7 @@ ui <- fluidPage(
     }
     @media (max-width: 720px) {
       .lab-hero { display: block; padding: 22px; }
-      .petri-stage { margin: 18px auto 0; }
+      .petri-stage { display: none; }
       .metric-row { grid-template-columns: 1fr; }
       .overview-top { display: block; }
       .source-chip { margin-top: 8px; }
@@ -4162,6 +4891,13 @@ ui <- fluidPage(
     }
   ")),
   tags$script(HTML("
+    document.addEventListener('click', function(event) {
+      const button = event.target.closest('#preview_scale');
+      if (!button) return;
+      const actual = document.querySelector('.preview-frame').classList.toggle('actual-size');
+      button.setAttribute('aria-pressed', actual ? 'true' : 'false');
+      button.textContent = actual ? 'Fit to the page' : 'Show at actual size';
+    });
     document.addEventListener('click', async function(event) {
       const button = event.target.closest('#copy_legend_text');
       if (!button) return;
@@ -4239,47 +4975,10 @@ ui <- fluidPage(
       )
     )
   ),
-  div(
-    class = "bench-strip",
-    div(
-      class = "bench-card",
-      div(class = "bench-art", div(class = "pipette")),
-      span(class = "bench-title", "Import replicate rows"),
-      p(class = "bench-text", "Map your sample, treatment, time, replicate, and CFU columns without reshaping the file first.")
-    ),
-    div(
-      class = "bench-card",
-      div(
-        class = "bench-art",
-        div(
-          class = "mini-plate",
-          span(style = "--x: 18%; --y: 22%; --c: #6aa6a1;"),
-          span(style = "--x: 58%; --y: 18%; --c: #d66b63;"),
-          span(style = "--x: 42%; --y: 50%; --c: #31535a;"),
-          span(style = "--x: 67%; --y: 62%; --c: #4c78a8;")
-        )
-      ),
-      span(class = "bench-title", "Check the experiment"),
-      p(class = "bench-text", "QC cards flag replicate structure before you trust error bars, comparisons, or exported tables.")
-    ),
-    div(
-      class = "bench-card",
-      div(
-        class = "bench-art",
-        div(
-          class = "mini-bars",
-          span(style = "--h: 22px; --c: #7aa6c2;"),
-          span(style = "--h: 42px; --c: #4c78a8;"),
-          span(style = "--h: 31px; --c: #d66b63;"),
-          span(style = "--h: 54px; --c: #6aa6a1;")
-        )
-      ),
-      span(class = "bench-title", "Export editable figures"),
-      p(class = "bench-text", "Download SVG, PDF, high-DPI PNG, or PowerPoint with editable vector art when rvg is installed.")
-    )
-  ),
   sidebarLayout(
     sidebarPanel(
+      tags$a(class = "jump-to-figure", href = "#figure_area", "Jump to figure"),
+      sidebar_section("Data", open = TRUE,
       fileInput("file", "Upload CFU table (CSV or Excel)", accept = c(".csv", ".tsv", ".txt", ".xlsx", ".xls")),
       # Table layout and the sheet describe the DATA, not the figure: they are
       # rendered by the server and are deliberately not plot settings, so no
@@ -4322,12 +5021,13 @@ ui <- fluidPage(
         "LOD keeps them as censored observations. Either way, the rule, the count and ",
         "the affected wells are written into the QC tab, the manifest and the bundle."
       ),
-      tags$hr(),
+      ),
+      sidebar_section("Plot mode, samples and statistics", open = TRUE,
       selectInput(
         "plot_mode", "Plot mode",
         choices = c(
           "Combined samples, faceted by time" = "combined",
-          "One sample, both timepoints" = "sample_both",
+          "One sample, all timepoints" = "sample_both",
           "One sample, one timepoint" = "sample_time",
           "Paired survival (readout vs baseline)" = "survival"
         )
@@ -4337,7 +5037,7 @@ ui <- fluidPage(
         "Auto for selected plot" = "auto",
         "Survival vs no change (paired)" = "survival_vs_zero",
         "Sample/vector comparison" = "sample",
-        "0 min vs 120 min" = "time",
+        "Between timepoints" = "time",
         "Each treatment vs control" = "concentration_vs_control",
         "All treatment pairs" = "concentration_all",
         "None" = "none"
@@ -4347,12 +5047,17 @@ ui <- fluidPage(
         "Welch t-test on log10(CFU)" = "welch",
         "Student t-test on log10(CFU)" = "student",
         "Wilcoxon rank-sum on log10(CFU)" = "wilcoxon",
+        "Dunn's test (ranks, after Kruskal-Wallis)" = "dunn",
         "Linear model + emmeans (app-side correction)" = "emmeans",
         "Linear model + emmeans, Tukey HSD post-hoc" = "emmeans_tukey",
         "Linear model + emmeans, Dunnett vs control" = "emmeans_dunnett"
       ), selected = "welch"),
-      helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
-      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row."),
+      conditionalPanel(
+        "input.plot_mode == 'survival' && (input.stats_method || '').indexOf('emmeans') == 0",
+        helpText("Linear-model tests are not available on a survival readout: survival vs no change is a one-sample t-test and the other comparisons run as Welch t-tests. The caption and the Statistics tab name the test that ran.")
+      ),
+      helpText("Tukey and Dunnett are classical post-hoc procedures on the model the ANOVA tab reports, and they control the family-wise error themselves -- the correction setting below is then ignored and the table says so. Tukey HSD is defined for all pairs: for Each treatment vs control, emmeans applies Sidak's correction in its place, and the caption names Sidak. The t-test and rank-test families are independent of that ANOVA; the ANOVA tab spells out which relationship applies."),
+      helpText("The rank test drops the normality assumption, but it also has very little power at n=3: with three versus three replicates the smallest two-sided p it can return is 0.1, so nothing can reach 0.05. The Statistics tab flags this per row. Dunn's test pools the ranks of every group in a panel. It needs three or more groups, where it can reach 0.05 at n=3, and it leaves a panel with two groups untested. Its p value is a normal approximation, rough at small n."),
       selectInput("p_adjust", "Multiple-comparison correction", choices = c("BH", "holm", "bonferroni", "none"), selected = "BH"),
       selectInput("p_adjust_scope", "Correction scope", choices = c(
         "Across current table" = "global",
@@ -4361,7 +5066,8 @@ ui <- fluidPage(
       radioButtons("label_kind", "Statistic label", choices = c("Stars" = "stars", "Exact q values" = "q"), selected = "stars", inline = TRUE),
       checkboxInput("show_ns", "Show ns labels", value = FALSE),
       helpText("Default stats use replicate-level Welch t-tests on log10(CFU). Use emmeans when you want model-based marginal means."),
-      tags$hr(),
+      ),
+      sidebar_section("Y axis, error bars and quick presets",
       selectInput("y_mode", "Y-axis", choices = c("log10(CFU)" = "log10", "Raw CFU on log axis" = "raw_log_axis"), selected = "log10"),
       selectInput("chart_geom", "Mean shown as", choices = c(
         "Bars from zero" = "bar",
@@ -4383,8 +5089,8 @@ ui <- fluidPage(
       tags$hr(),
       actionButton("preset_publication", "Publication preset"),
       actionButton("preset_clean", "Clean no-stats preset"),
-      tags$hr(),
-      h4("Figure size"),
+      ),
+      sidebar_section("Figure size",
       selectInput("size_mode", "Width and height describe", choices = c(
         "The whole figure" = "total",
         "The plot panel only" = "panel"
@@ -4408,9 +5114,10 @@ ui <- fluidPage(
         column(6, actionButton("size_nature_double", "Nature 2-col (183 mm)"))
       ),
       helpText("Switching units converts the numbers, so the physical figure stays the same size. The preview above the export buttons is drawn at exactly this geometry, so the font sizes you see are the font sizes you get."),
-      tags$hr(),
+      ),
+      sidebar_section("Titles, labels and units",
       textInput("plot_title", "Plot title", value = "CFU assay summary"),
-      textInput("plot_subtitle", "Plot subtitle", value = "Stars show BH-adjusted comparisons: ns, * q<0.05, ** q<0.01, *** q<0.001"),
+      textInput("plot_subtitle", "Plot subtitle", value = DEFAULT_SUBTITLE),
       checkboxInput("show_subtitle", "Show subtitle", value = TRUE),
       checkboxInput("hide_subtitle_no_stats", "Hide subtitle when statistics are set to None", value = TRUE),
       checkboxInput("show_method_caption", "Show methods caption (error-bar type, test, correction)", value = TRUE),
@@ -4423,6 +5130,8 @@ ui <- fluidPage(
       textInput("time_unit", "Time unit suffix", value = "min"),
       checkboxInput("append_time_unit", "Append unit to numeric time labels", value = TRUE),
       textInput("legend_title", "Legend title", value = ""),
+      ),
+      sidebar_section("Theme, ticks and lines",
       radioButtons("bar_orientation", "Bar orientation", choices = c("Vertical" = "vertical", "Horizontal" = "horizontal"), selected = "vertical", inline = TRUE),
       selectInput("plot_theme", "Plot theme", choices = c(
         "Classic journal axes" = "classic",
@@ -4446,6 +5155,8 @@ ui <- fluidPage(
       colourInput("bar_outline_color", "Bar/point outline color", value = "#262626"),
       sliderInput("bar_outline_width", "Bar outline width", min = 0, max = 1.5, value = 0.25),
       sliderInput("errorbar_width", "Error bar line width", min = 0.2, max = 2, value = 0.55),
+      ),
+      sidebar_section("Colours",
       actionButton("apply_okabe_ito", "Apply Okabe-Ito colorblind palette"),
       helpText("Okabe-Ito is a colorblind-safe qualitative palette (Wong 2011). Applies to sample, time, and single-bar colors."),
       helpText("Colours belong to sample and timepoint NAMES, so a strain keeps its colour in every figure and every CSV of the session. A name seen for the first time takes the next unused colour."),
@@ -4458,6 +5169,8 @@ ui <- fluidPage(
       ), selected = "group"),
       uiOutput("bar_color_ui"),
       colourInput("stat_color", "Statistic label color", value = "#262626"),
+      ),
+      sidebar_section("Bars, points and font",
       sliderInput("bar_width", "Bar width", min = 0.35, max = 0.95, value = 0.68),
       sliderInput("dodge_width", "Dodge width", min = 0.45, max = 1.1, value = 0.78),
       sliderInput("point_size", "Point size", min = 0.8, max = 4, value = 1.8),
@@ -4479,8 +5192,8 @@ ui <- fluidPage(
       sliderInput("subtitle_size", "Subtitle font size", min = 7, max = 16, value = 10),
       sliderInput("stat_size", "Statistic label size", min = 2, max = 7, value = 3),
       sliderInput("x_angle", "X-label angle", min = 0, max = 70, value = 35),
-      tags$hr(),
-      h4("Text placement"),
+      ),
+      sidebar_section("Text and legend placement",
       helpText("0 is left, 0.5 centred, 1 right."),
       sliderInput("title_hjust", "Title", min = 0, max = 1, value = 0, step = 0.05),
       sliderInput("subtitle_hjust", "Subtitle", min = 0, max = 1, value = 0, step = 0.05),
@@ -4492,14 +5205,14 @@ ui <- fluidPage(
       sliderInput("legend_y", "Inside legend y", min = 0, max = 1, value = 0.98),
       sliderInput("legend_just_x", "Inside legend anchor x", min = 0, max = 1, value = 1),
       sliderInput("legend_just_y", "Inside legend anchor y", min = 0, max = 1, value = 1),
-      tags$hr(),
-      h4("Animation"),
+      ),
+      sidebar_section("Animation and PowerPoint",
       sliderInput("animation_fps", "GIF frames per second", min = 1, max = 20, value = 6),
       sliderInput("animation_duration", "GIF duration (seconds)", min = 1, max = 12, value = 4),
       numericInput("animation_dpi", "GIF resolution (DPI)", value = 150, min = 72, max = 300),
       checkboxInput("ppt_editable", "PowerPoint figure is editable vector art", value = TRUE),
-      tags$hr(),
-      h4("Reproducibility"),
+      ),
+      sidebar_section("Paper style, presets and scripts",
       div(
         class = "paper-style-box",
         tags$strong("Paper style"),
@@ -4519,6 +5232,7 @@ ui <- fluidPage(
       downloadButton("download_preset", "Save plot preset"),
       downloadButton("download_manifest", "Analysis manifest"),
       downloadButton("download_r_script", "Export R script")
+      )
     ),
     mainPanel(
       tabsetPanel(
@@ -4527,24 +5241,7 @@ ui <- fluidPage(
           br(),
           uiOutput("data_status"),
           div(
-            class = "figure-guide",
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Publication"),
-              span(class = "guide-text", "Set exact inches, DPI, axis limits, tick spacing, fonts, and legend position before export.")
-            ),
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Editable"),
-              span(class = "guide-text", "Use SVG/PDF for vector editing or PowerPoint with editable vector art when rvg is installed.")
-            ),
-            div(
-              class = "guide-card",
-              span(class = "guide-label", "Reusable"),
-              span(class = "guide-text", "Size presets keep figure geometry consistent across CFU projects, talks, and manuscript panels.")
-            )
-          ),
-          div(
+            id = "figure_area",
             class = "canvas-bar",
             radioButtons("canvas_mode", "Canvas", inline = TRUE, selected = "off", choices = c(
               "Off" = "off",
@@ -4552,7 +5249,10 @@ ui <- fluidPage(
               "Move stat labels" = "stats"
             )),
             span(class = "canvas-hint", textOutput("canvas_hint", inline = TRUE)),
-            actionButton("canvas_reset", "Reset placement", class = "canvas-reset")
+            # Client-side only: how large the preview is shown changes no export.
+            tags$button(id = "preview_scale", type = "button", class = "btn btn-default btn-sm",
+                        `aria-pressed` = "false", "Show at actual size"),
+            actionButton("canvas_reset", "Reset placement", class = "canvas-reset btn-sm")
           ),
           div(
             class = "preview-frame",
@@ -4597,7 +5297,26 @@ ui <- fluidPage(
           ),
           br(),
           actionButton("copy_plot", "Copy current plot"),
-          span(id = "copy_plot_status", class = "copy-status")
+          span(id = "copy_plot_status", class = "copy-status"),
+          br(), br(),
+          div(
+            class = "figure-guide",
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Publication"),
+              span(class = "guide-text", "Set exact inches, DPI, axis limits, tick spacing, fonts, and legend position before export.")
+            ),
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Editable"),
+              span(class = "guide-text", "Use SVG/PDF for vector editing or PowerPoint with editable vector art when rvg is installed.")
+            ),
+            div(
+              class = "guide-card",
+              span(class = "guide-label", "Reusable"),
+              span(class = "guide-text", "Size presets keep figure geometry consistent across CFU projects, talks, and manuscript panels.")
+            )
+          )
         ),
         tabPanel("Cleaned data", br(), DTOutput("cleaned_table"), downloadButton("download_cleaned", "Download cleaned CSV")),
         tabPanel("Summary", br(), DTOutput("summary_table"), downloadButton("download_summary", "Download summary CSV")),
@@ -4624,6 +5343,45 @@ ui <- fluidPage(
           DTOutput("anova_table"), downloadButton("download_anova", "Download ANOVA CSV")
         )
       )
+    )
+  ),
+  div(
+    class = "bench-strip",
+    div(
+      class = "bench-card",
+      div(class = "bench-art", div(class = "pipette")),
+      span(class = "bench-title", "Import replicate rows"),
+      p(class = "bench-text", "Map your sample, treatment, time, replicate, and CFU columns without reshaping the file first.")
+    ),
+    div(
+      class = "bench-card",
+      div(
+        class = "bench-art",
+        div(
+          class = "mini-plate",
+          span(style = "--x: 18%; --y: 22%; --c: #6aa6a1;"),
+          span(style = "--x: 58%; --y: 18%; --c: #d66b63;"),
+          span(style = "--x: 42%; --y: 50%; --c: #31535a;"),
+          span(style = "--x: 67%; --y: 62%; --c: #4c78a8;")
+        )
+      ),
+      span(class = "bench-title", "Check the experiment"),
+      p(class = "bench-text", "QC cards flag replicate structure before you trust error bars, comparisons, or exported tables.")
+    ),
+    div(
+      class = "bench-card",
+      div(
+        class = "bench-art",
+        div(
+          class = "mini-bars",
+          span(style = "--h: 22px; --c: #7aa6c2;"),
+          span(style = "--h: 42px; --c: #4c78a8;"),
+          span(style = "--h: 31px; --c: #d66b63;"),
+          span(style = "--h: 54px; --c: #6aa6a1;")
+        )
+      ),
+      span(class = "bench-title", "Export editable figures"),
+      p(class = "bench-text", "Download SVG, PDF, high-DPI PNG, or PowerPoint with editable vector art when rvg is installed.")
     )
   )
 )
@@ -4759,6 +5517,8 @@ server <- function(input, output, session) {
     unused <- setdiff(names(res$data), used)
     list(ok = TRUE, text = c(
       import_sentences(res$info, mapping),
+      if (!role_is_none(mapping$time)) time_unit_sentence(
+        mapping$time, res$data[[mapping$time]], time_unit_used(), isTRUE(input$append_time_unit)),
       if (length(unused) > 0 && length(roles_set_to_none(mapping)) > 0)
         paste0("Not used: ", quote_names(unused), ".")
     ))
@@ -4771,30 +5531,62 @@ server <- function(input, output, session) {
     div(class = "lab-tip ok", lapply(notes$text, function(t) div(t)))
   })
 
+  # What a loaded preset still has to hand to the controls that are rebuilt.
+  # Read isolated, and an entry is dropped as soon as its input shows it, so the
+  # user's later choices stand.
+  pending_settings <- reactiveVal(list())
+  # Replicate matching is a claim about the file it was made for, not the next.
+  observeEvent(input$file, {
+    p <- pending_settings()
+    pending_settings(p[setdiff(names(p), "surv_match_replicates")])
+  }, priority = 20)
+  observe({
+    p <- pending_settings()
+    ids <- intersect(names(p), rebuilt_setting_ids)
+    same <- function(a, b) identical(as.character(a), as.character(b)) || (length(a) == 1 && is.na(a) && (b %in% "NA" || is.na(b)))
+    done <- vapply(ids, function(id) !is.null(input[[id]]) && isTRUE(same(input[[id]], p[[id]])), logical(1))
+    if (any(done)) pending_settings(p[setdiff(names(p), ids[done])])
+  })
+
+  # Axis limits last typed for each kind of axis, so a change of plot mode that
+  # keeps the axis keeps its limits.
+  axis_limits <- new.env(parent = emptyenv())
+  observeEvent(list(input$y_min, input$y_max), {
+    assign(axis_kind_of(input$plot_mode, input$y_mode), list(y_min = input$y_min, y_max = input$y_max), envir = axis_limits)
+  }, ignoreInit = TRUE)
+  axis_limit_value <- function(id, kind, default) {
+    p <- isolate(pending_settings())
+    if (id %in% names(p) && identical(p$axis_kind, kind)) return(suppressWarnings(as.numeric(p[[id]] %||% NA)))
+    seen <- axis_limits[[kind]]
+    if (is.null(seen)) default else suppressWarnings(as.numeric(seen[[id]] %||% NA))
+  }
+
   output$axis_limit_ui <- renderUI({
+    kind <- axis_kind_of(input$plot_mode, input$y_mode)
     if (identical(input$plot_mode, "survival")) {
       return(tagList(
         selectInput("surv_scale", "Survival axis shown as", choices = c(
           "log10 survival ratio" = "log10",
           "Fold change" = "fold",
           "Percent of baseline" = "percent"
-        ), selected = "log10"),
+        ), selected = kept_choice(isolate(pending_settings())$surv_scale %||% isolate(input$surv_scale), NULL,
+                                  c("log10", "fold", "percent"), "log10")),
         helpText("All three are the same numbers with different tick labels, so switching never rescales the data. Fold change and percent are read on a log spacing, which is why they are not offered on a linear axis."),
-        numericInput("y_min", "Y minimum (log10 ratio)", value = NA),
-        numericInput("y_max", "Y maximum (log10 ratio)", value = NA),
+        numericInput("y_min", "Y minimum (log10 ratio)", value = axis_limit_value("y_min", kind, NA)),
+        numericInput("y_max", "Y maximum (log10 ratio)", value = axis_limit_value("y_max", kind, NA)),
         helpText("Enter log10 ratios: -1 is a 10-fold drop, 0 is no change, 1 is a 10-fold rise.")
       ))
     }
     if (input$y_mode == "raw_log_axis") {
       tagList(
-        numericInput("y_min", "Y minimum (raw CFU)", value = NA),
-        numericInput("y_max", "Y maximum (raw CFU)", value = NA),
+        numericInput("y_min", "Y minimum (raw CFU)", value = axis_limit_value("y_min", kind, NA)),
+        numericInput("y_max", "Y maximum (raw CFU)", value = axis_limit_value("y_max", kind, NA)),
         helpText("For raw CFU on a log axis, enter raw CFU values such as 1e3 or 1e9. Major/minor tick spacing is entered in log10 intervals.")
       )
     } else {
       tagList(
-        numericInput("y_min", "Y minimum (log10 CFU)", value = 0),
-        numericInput("y_max", "Y maximum (log10 CFU)", value = NA),
+        numericInput("y_min", "Y minimum (log10 CFU)", value = axis_limit_value("y_min", kind, 0)),
+        numericInput("y_max", "Y maximum (log10 CFU)", value = axis_limit_value("y_max", kind, NA)),
         helpText("For log10(CFU), enter log10 values such as 0, 8, 10, or 12. Major/minor tick spacing uses the same log10 units.")
       )
     }
@@ -5014,6 +5806,12 @@ server <- function(input, output, session) {
       }
       applied[[id]] <- value
     }
+    rebuilt <- applied[intersect(names(applied), rebuilt_setting_ids)]
+    if (length(rebuilt) > 0) {
+      rebuilt$axis_kind <- axis_kind_of(settings$plot_mode %||% isolate(input$plot_mode),
+                                        settings$y_mode %||% isolate(input$y_mode))
+      pending_settings(rebuilt)
+    }
     if (!is.null(settings$bar_palette) && length(settings$bar_palette) > 0) {
       pal <- unlist(settings$bar_palette)
       for (key in names(pal)) {
@@ -5028,6 +5826,10 @@ server <- function(input, output, session) {
     for (kind in c("samples", "times")) {
       pal <- unlist(settings[[if (identical(kind, "samples")) "sample_palette" else "time_palette"]])
       if (length(pal) > 0 && !is.null(names(pal))) {
+        # Names a preset or paper style colours are the paper's: they stay when
+        # the demo data or a unit label goes.
+        demo_colours[[kind]] <- unlist(demo_colours[[kind]])[setdiff(names(demo_colours[[kind]]), names(pal))]
+        if (identical(kind, "times")) time_labels_now$kept <- union(time_labels_now$kept, names(pal))
         for (nm in names(pal)) {
           reg[[kind]][[nm]] <- as.character(pal[[nm]])
           if (nm %in% lv[[kind]]) updateColourInput(session, colour_input_id(kind, nm), value = as.character(pal[[nm]]))
@@ -5068,6 +5870,16 @@ server <- function(input, output, session) {
     invisible(applied)
   }
 
+  # The settings as a preset or a paper style saves them. A time unit the app
+  # read from this file's header is left out: it describes the file, and the next
+  # file has a header of its own. A unit the user typed is saved.
+  saved_settings_payload <- function() {
+    reg <- colour_registry()
+    payload <- plot_settings_payload(input, reg$samples, reg$times)
+    if (time_unit_is_auto()) payload$settings$time_unit <- NULL
+    payload
+  }
+
   # What the last preset or paper style actually set, for the record and tests.
   last_applied_settings <- reactiveVal(NULL)
 
@@ -5082,8 +5894,17 @@ server <- function(input, output, session) {
       }
     )
     if (is.null(preset)) return()
-    settings <- preset$settings %||% preset
-    last_applied_settings(apply_preset_settings(settings, session))
+    settings <- settings_from_json(preset)
+    if (is.null(settings)) {
+      showNotification("That file holds no CFU Plot Studio settings, so nothing was applied.", type = "error", duration = 8)
+      return()
+    }
+    applied <- tryCatch(apply_preset_settings(settings, session), error = function(e) e)
+    if (inherits(applied, "error")) {
+      showNotification(paste0("The preset could not be applied: ", conditionMessage(applied)), type = "error", duration = 10)
+      return()
+    }
+    last_applied_settings(applied)
     showNotification("Plot preset loaded.", type = "message")
   })
 
@@ -5111,8 +5932,17 @@ server <- function(input, output, session) {
       paper_style_status(paste0("Paper style at ", path, " could not be read; nothing was applied."))
       return(invisible(NULL))
     }
-    settings <- style$settings %||% style
-    applied <- apply_preset_settings(settings, session, skip = unname(figure_specific_setting_ids))
+    settings <- settings_from_json(style)
+    applied <- if (is.null(settings)) NULL else tryCatch(
+      # Matching replicates is a claim about how one experiment was run, and it
+      # moves the p values: never switched on by a style.
+      apply_preset_settings(settings, session, skip = c(unname(figure_specific_setting_ids), "surv_match_replicates")),
+      error = function(e) NULL)
+    if (is.null(applied)) {
+      paper_style_status(paste0("Paper style at ", path, " is damaged or is not a paper style; the app defaults are in use. ",
+                                "Save as paper style replaces it."))
+      return(invisible(NULL))
+    }
     last_applied_settings(applied)
     paper_style_status(paste0("Paper style: ", path, ", saved ", style$created_at %||% "at an unknown time"))
     invisible(applied)
@@ -5127,8 +5957,7 @@ server <- function(input, output, session) {
       return()
     }
     path <- paper_style_path()
-    reg <- colour_registry()
-    payload <- plot_settings_payload(input, reg$samples, reg$times)
+    payload <- saved_settings_payload()
     payload <- c(payload[1], list(kind = "paper_style"), payload[-1])
     written <- tryCatch({
       dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
@@ -5252,14 +6081,15 @@ server <- function(input, output, session) {
     if (is.null(click)) return()
 
     if (identical(mode, "legend")) {
-      dom <- click$domain
-      if (is.null(dom)) return()
-      # Click arrives in data units; legend.position.inside wants panel-relative
-      # 0-1. Clamp so a click outside the panel cannot push the legend off-figure.
-      rel_x <- (click$x - dom$left) / (dom$right - dom$left)
-      rel_y <- (click$y - dom$bottom) / (dom$top - dom$bottom)
-      rel_x <- max(0, min(1, rel_x))
-      rel_y <- max(0, min(1, rel_y))
+      facets <- if (identical(input$plot_mode, "combined")) levels(droplevels(plot_data()$time_min)) else character(0)
+      panel <- match(as.character(click$panelvar1 %||% NA), facets)
+      if (is.na(panel)) { panel <- 1; facets <- character(0) }
+      # theme_classic's panel spacing is half the base font size, in points.
+      at <- click_in_panels(click, panel, max(1, length(facets)),
+                            gap = (input$font_size %||% 11) / 2 / 72 * PREVIEW_PPI)
+      if (is.null(at)) return()
+      rel_x <- at$x
+      rel_y <- at$y
       updateSelectInput(session, "legend_position", selected = "inside")
       updateSliderInput(session, "legend_x", value = round(rel_x, 2))
       updateSliderInput(session, "legend_y", value = round(rel_y, 2))
@@ -5271,6 +6101,10 @@ server <- function(input, output, session) {
     }
 
     ann <- current_annotation()
+    # Labels in another facet can share the same x and y; the click names its facet.
+    if (is.null(canvas$selected) && !is.null(click$panelvar1) && "time_min" %in% names(ann)) {
+      ann <- ann[as.character(ann$time_min) %in% as.character(click$panelvar1), , drop = FALSE]
+    }
     if (nrow(ann) == 0) {
       showNotification("There are no statistic labels on this figure to move.", type = "warning")
       return()
@@ -5324,6 +6158,23 @@ server <- function(input, output, session) {
 
   # The sample and timepoint names in the loaded data, in level order; empty
   # before the columns are mapped.
+  # Names the demo data put in the registry with the colour it gave them. They
+  # are not samples of the user's, so they leave with the demo unless the user or
+  # a preset has given them a colour of their own.
+  demo_colours <- new.env(parent = emptyenv())
+  observeEvent(input$file, {
+    reg <- colour_registry()
+    for (kind in c("samples", "times")) {
+      given <- unlist(demo_colours[[kind]])
+      untouched <- names(given)[vapply(names(given), function(nm) identical(unname(reg[[kind]][nm]), unname(given[nm])), logical(1))]
+      reg[[kind]] <- reg[[kind]][setdiff(names(reg[[kind]]), untouched)]
+      demo_colours[[kind]] <- NULL
+    }
+    colour_registry(reg)
+  }, priority = 20)
+  # The timepoint labels of the file in use, by their value in the file.
+  time_labels_now <- new.env(parent = emptyenv())
+
   current_levels <- reactive({
     d <- tryCatch(cfu_data(), error = function(e) NULL)
     if (is.null(d)) return(list(samples = character(0), times = character(0)))
@@ -5337,10 +6188,36 @@ server <- function(input, output, session) {
   observeEvent(current_levels(), {
     lv <- current_levels()
     reg <- colour_registry()
+    # Typing a unit relabels every timepoint ("0 h", "0 ho", "0 hou"). The same
+    # timepoints of the same file keep their colours under the new label, and
+    # the old label leaves the registry; without this every pause in the typing
+    # registered another set and the real labels ended up gold and brown.
+    d <- tryCatch(cfu_data(), error = function(e) NULL)
+    if (!is.null(d) && length(lv$times) > 0) {
+      now <- d %>% distinct(raw = as.character(time_raw), label = as.character(time_min))
+      key <- tryCatch(filter_key(), error = function(e) NA_character_)
+      if (identical(time_labels_now$key, key)) {
+        was <- time_labels_now$table
+        for (i in seq_len(nrow(now))) {
+          old <- was$label[match(now$raw[i], was$raw)]
+          if (is.na(old) || identical(old, now$label[i]) || !old %in% names(reg$times)) next
+          if (!now$label[i] %in% names(reg$times)) reg$times[[now$label[i]]] <- reg$times[[old]]
+          if (!old %in% c(now$label, time_labels_now$kept)) reg$times <- reg$times[names(reg$times) != old]
+        }
+      }
+      time_labels_now$key <- key
+      time_labels_now$table <- now
+    }
     new <- list(samples = extend_colour_registry(reg$samples, lv$samples, "samples"),
                 times = extend_colour_registry(reg$times, lv$times, "times"))
-    if (!identical(new, reg)) colour_registry(new)
-  })
+    if (identical(active_source(), "demo")) {
+      for (kind in c("samples", "times")) {
+        added <- setdiff(names(new[[kind]]), names(isolate(colour_registry())[[kind]]))
+        demo_colours[[kind]] <- c(unlist(demo_colours[[kind]]), new[[kind]][added])
+      }
+    }
+    if (!identical(new, isolate(colour_registry()))) colour_registry(new)
+  }, priority = 10)
 
   # Picker -> registry. A picker writes only when its value CHANGES: a picker
   # for a name that left the data keeps its last value in `input`, and that
@@ -5494,6 +6371,42 @@ server <- function(input, output, session) {
     )
   })
 
+  # The unit on the timepoint labels. While the box still holds what the app
+  # itself put there, the unit named in the time column's header wins; a unit
+  # the user (or a preset) typed is never overridden. `pending` covers the
+  # moment between asking the page to change the box and the box changing.
+  unit_state <- reactiveValues(auto = "min", pending = NULL)
+  # "min" when the header names no unit; NULL while the columns are not mapped.
+  header_unit <- reactive({
+    m <- tryCatch(column_mapping(), error = function(e) NULL)
+    if (is.null(m)) NULL else time_header_unit(m$time) %||% "min"
+  })
+  time_unit_is_auto <- reactive(
+    !is.null(unit_state$pending) || identical(input$time_unit %||% "min", unit_state$auto)
+  )
+  time_unit_used <- reactive({
+    typed <- input$time_unit %||% "min"
+    if (!is.null(unit_state$pending)) unit_state$pending
+    else if (identical(typed, unit_state$auto)) header_unit() %||% typed
+    else typed
+  })
+  observeEvent(header_unit(), {
+    typed <- input$time_unit %||% "min"
+    if (is.null(unit_state$pending) && !identical(typed, unit_state$auto)) return()
+    if (identical(typed, header_unit())) {
+      unit_state$pending <- NULL
+      unit_state$auto <- typed
+      return()
+    }
+    unit_state$pending <- header_unit()
+    updateTextInput(session, "time_unit", value = header_unit())
+  }, priority = 5)
+  observeEvent(input$time_unit, {
+    if (is.null(unit_state$pending)) return()
+    if (identical(input$time_unit, unit_state$pending)) unit_state$auto <- unit_state$pending
+    unit_state$pending <- NULL
+  }, ignoreInit = TRUE, priority = 5)
+
   cfu_data <- reactive({
     raw <- raw_data()
     mapping <- column_mapping()
@@ -5501,7 +6414,7 @@ server <- function(input, output, session) {
       raw,
       mapping,
       treatment_unit = input$treatment_unit %||% "",
-      time_unit = input$time_unit %||% "min",
+      time_unit = time_unit_used(),
       append_treatment_unit = isTRUE(input$append_treatment_unit),
       append_time_unit = isTRUE(input$append_time_unit),
       lod_mode = input$lod_mode %||% "exclude",
@@ -5565,6 +6478,8 @@ server <- function(input, output, session) {
       n_affected = length(idx),
       n_substituted = if (identical(mode, "substitute") && !is.na(sub_value)) length(idx) else 0L,
       n_excluded = if (identical(mode, "substitute") && !is.na(sub_value)) 0L else length(idx),
+      n_counted_below = if (identical(mode, "substitute") && !is.na(sub_value))
+        sum(vals > 0 & vals < as.numeric(input$lod_value %||% LOD_DEFAULT), na.rm = TRUE) else 0L,
       wells = if (length(idx) == 0) tibble() else tibble(
         sample = roles$sample[idx],
         treatment = roles$concentration[idx],
@@ -5580,7 +6495,8 @@ server <- function(input, output, session) {
   output$data_status <- renderUI({
     dat <- data_if_ready(filtered_data())
     if (is.null(dat)) return(NULL)
-    rep_counts <- dat %>%
+    # Counted at the unit of replication, not in plates.
+    rep_counts <- aggregate_biological_replicates(dat) %>%
       group_by(sample, concentration_label, time_min) %>%
       summarise(n_reps = n_distinct(replicate), .groups = "drop")
     min_reps <- if (nrow(rep_counts) > 0) min(rep_counts$n_reps, na.rm = TRUE) else NA_integer_
@@ -5621,8 +6537,8 @@ server <- function(input, output, session) {
       collapsed <- nrow(dat) - nrow(aggregate_biological_replicates(dat))
       if (collapsed > 0) {
         div(class = "lab-tip ok", sprintf(
-          "%d technical measurement(s) are averaged on the log10 scale into their biological replicate before any test, so n counts cultures rather than plates.",
-          collapsed
+          "%d measurements are averaged on the log10 scale into %d biological replicate values before any bar, error bar or test, so n counts cultures rather than plates.",
+          sum(!is.na(dat$bio_replicate)), nrow(aggregate_biological_replicates(dat))
         ))
       } else NULL
     }
@@ -5644,6 +6560,10 @@ server <- function(input, output, session) {
     } else {
       NULL
     }
+    # A counted 20 below an LOD of 100 plots lower than a zero set to the LOD.
+    # The counts are left as entered; the reader has to know.
+    below <- lod_report()$n_counted_below
+    below_tip <- if (below > 0) div(class = "lab-tip warn", below_lod_sentence(below, input$lod_value, input$lod_rule)) else NULL
     # Pairing loses whole replicates in a way the CFU<=0 banner cannot describe:
     # a well can survive the filter and still contribute nothing because its
     # partner did not. Cells that end up empty vanish from the figure entirely.
@@ -5715,6 +6635,7 @@ server <- function(input, output, session) {
       rep_tip,
       tip,
       drop_tip,
+      below_tip,
       pair_tip,
       tags$span(
         style = "display:none;",
@@ -5723,9 +6644,46 @@ server <- function(input, output, session) {
     )
   })
 
+  # The filters are rebuilt whenever the data is re-prepared, which includes
+  # typing a unit or changing the LOD rule. For the same file and columns they
+  # keep the choice in force; a new file starts from its own defaults.
+  filter_memory <- new.env(parent = emptyenv())
+  label_raw <- new.env(parent = emptyenv())
+  filter_key <- function() paste(c(active_source(), input$file$datapath, import_info()$sheet, import_info()$layout,
+                                   unlist(column_mapping())), collapse = "\r")
+  keep_filter <- function(id, levels_vec, default, multiple = FALSE, labels = NULL, raw = NULL) {
+    key <- isolate(filter_key())
+    before <- filter_memory[[id]]
+    current <- isolate(input[[id]])
+    was <- before$levels
+    if (!is.null(labels)) {
+      # Labels carry the unit, so a choice made as "24 min" is found again as
+      # "24 h" through the value in the file.
+      pairs <- !duplicated(as.character(labels)) & nzchar(as.character(labels))
+      for (i in which(pairs)) assign(as.character(labels)[i], as.character(raw)[i], envir = label_raw)
+      relabel <- function(x) {
+        old <- vapply(as.character(x), function(l) if (nzchar(l)) label_raw[[l]] %||% l else l, character(1), USE.NAMES = FALSE)
+        hit <- match(old, as.character(raw))
+        ifelse(is.na(hit), as.character(x), as.character(labels)[hit])
+      }
+      if (length(current) > 0) current <- relabel(current)
+      if (length(was) > 0) was <- relabel(was)
+    }
+    assign(id, list(key = key, levels = levels_vec), envir = filter_memory)
+    preset <- isolate(pending_settings())[[id]]
+    if (any(preset %in% levels_vec)) return(kept_choice(preset, NULL, levels_vec, default, multiple))
+    if (!identical(before$key, key)) return(default)
+    kept_choice(current, was, levels_vec, default, multiple)
+  }
+
   output$filter_ui <- renderUI({
     dat <- data_if_ready(cfu_data())
     if (is.null(dat)) return(NULL)
+    sl <- levels(dat$sample)
+    tlv <- levels(dat$time_min)
+    keep_time <- function(id, choices, default, multiple = FALSE) {
+      keep_filter(id, choices, default, multiple, labels = dat$time_min, raw = dat$time_raw)
+    }
     # With no time column there is one unlabelled timepoint: nothing to choose,
     # so no timepoint menu is offered and nothing is filtered on it.
     no_time <- no_time_column()
@@ -5734,30 +6692,36 @@ server <- function(input, output, session) {
       if (!is.null(refusal)) return(div(class = "lab-tip warn", refusal))
       tl <- survival_time_levels(dat)
       return(tagList(
-        selectizeInput("samples", "Samples to include", choices = levels(dat$sample),
-                       selected = levels(dat$sample), multiple = TRUE),
-        selectInput("surv_baseline", "Baseline timepoint", choices = tl, selected = tl[1]),
-        selectInput("surv_readout", "Readout timepoint", choices = tl, selected = tl[length(tl)]),
+        selectizeInput("samples", "Samples to include", choices = sl,
+                       selected = keep_filter("samples", sl, sl, multiple = TRUE), multiple = TRUE),
+        selectInput("surv_baseline", "Baseline timepoint", choices = tl,
+                    selected = keep_time("surv_baseline", tl, tl[1])),
+        selectInput("surv_readout", "Readout timepoint", choices = tl,
+                    selected = keep_time("surv_readout", tl, tl[length(tl)])),
         helpText("Survival is the readout divided by the baseline within each replicate. Both timepoints are consumed to form the ratio, so there is no timepoint filter in this mode."),
         checkboxInput("surv_match_replicates",
-                      "Replicate labels match across samples and treatments", value = FALSE),
+                      "Replicate labels match across samples and treatments",
+                      value = identical(keep_filter("surv_match_replicates", c("TRUE", "FALSE"), "FALSE"), "TRUE")),
         helpText("Tick this only if replicate 1 of one construct and replicate 1 of another really are the same experiment -- one split culture, one day. When they are, comparisons between constructs and between doses are run as PAIRED tests, which removes day-to-day variation and is markedly more sensitive. When they are not, ticking it invents a pairing and the p values are wrong. Nothing in the CSV can settle this, so it is off by default.")
       ))
     }
     if (input$plot_mode == "combined") {
       tagList(
-        selectizeInput("samples", "Samples to include", choices = levels(dat$sample), selected = levels(dat$sample), multiple = TRUE),
-        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        selectizeInput("samples", "Samples to include", choices = sl,
+                       selected = keep_filter("samples", sl, sl, multiple = TRUE), multiple = TRUE),
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = tlv,
+                                     selected = keep_time("times", tlv, tlv, multiple = TRUE), multiple = TRUE)
       )
     } else if (input$plot_mode == "sample_both") {
       tagList(
-        selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        if (!no_time) selectizeInput("times", "Timepoints to include", choices = levels(dat$time_min), selected = levels(dat$time_min), multiple = TRUE)
+        selectInput("single_sample", "Sample/vector", choices = sl, selected = keep_filter("single_sample", sl, sl[1])),
+        if (!no_time) selectizeInput("times", "Timepoints to include", choices = tlv,
+                                     selected = keep_time("times", tlv, tlv, multiple = TRUE), multiple = TRUE)
       )
     } else {
       tagList(
-        selectInput("single_sample", "Sample/vector", choices = levels(dat$sample), selected = levels(dat$sample)[1]),
-        if (!no_time) selectInput("single_time", "Timepoint", choices = levels(dat$time_min), selected = levels(dat$time_min)[1])
+        selectInput("single_sample", "Sample/vector", choices = sl, selected = keep_filter("single_sample", sl, sl[1])),
+        if (!no_time) selectInput("single_time", "Timepoint", choices = tlv, selected = keep_time("single_time", tlv, tlv[1]))
       )
     }
   })
@@ -5767,12 +6731,26 @@ server <- function(input, output, session) {
     if (is.null(dat)) return(NULL)
     # No treatment column, no control to choose.
     if (no_treatment_column()) return(NULL)
-    selectInput("control_concentration", "Control treatment", choices = levels(dat$concentration_label), selected = levels(dat$concentration_label)[1])
+    cl <- levels(dat$concentration_label)
+    selectInput("control_concentration", "Control treatment", choices = cl,
+                selected = keep_filter("control_concentration", cl, cl[1],
+                                       labels = dat$concentration_label, raw = dat$concentration_raw))
   })
+
+  # Whether each menu has ever held a choice. An empty menu is then the user's
+  # doing and gets a sentence; before that it is a menu still being built.
+  menu_filled <- reactiveValues(samples = FALSE, times = FALSE)
+  observeEvent(input$samples, menu_filled$samples <- TRUE)
+  observeEvent(input$times, menu_filled$times <- TRUE)
+  need_choice <- function(id, message) {
+    validate(need(length(input[[id]]) > 0 || !isTRUE(menu_filled[[id]]), message))
+  }
 
   filtered_data <- reactive({
     dat <- cfu_data()
     no_time <- no_time_column()
+    if (input$plot_mode %in% c("combined", "survival")) need_choice("samples", "Choose at least one sample.")
+    if (input$plot_mode %in% c("combined", "sample_both") && !no_time) need_choice("times", "Choose at least one timepoint.")
     # A filter still holding the previous file's names is not ready, exactly
     # like a stale column mapping: wait for the menus rather than report that
     # no rows remain.
@@ -5851,8 +6829,9 @@ server <- function(input, output, session) {
   current_summary <- reactive({
     # clamp_zero = FALSE in survival mode: 0 is the no-change reference there,
     # not a floor, and clamping would hide killing.
-    plot_summary(plot_data(), input$plot_mode, input$y_mode, input$error_type,
-                 clamp_zero = !identical(input$plot_mode, "survival"))
+    # One value per biological replicate, as in the tests: see summary_units().
+    figure_summary(plot_data(), input$plot_mode, input$y_mode, input$error_type,
+                   clamp_zero = !identical(input$plot_mode, "survival"))
   })
 
   current_stats <- reactive({
@@ -5888,8 +6867,18 @@ server <- function(input, output, session) {
 
   emmeans_adjust <- reactive(emmeans_adjust_for(input$stats_method))
 
+  # What current_stats() turned out to be, for the caption and the notes.
+  stats_run <- reactive({
+    if (identical(active_comparison(), "none")) return(NULL)
+    effective_statistics(current_stats(), input$stats_method %||% "welch")
+  })
+  # The method the relationship note describes: what ran, when something did.
+  pairwise_method <- reactive(if (isTRUE(stats_run()$ran)) stats_run()$stats_method else input$stats_method)
+
   current_anova <- reactive({
-    run_anova(plot_data(), input$stats_method)
+    out <- run_anova(plot_data(), input$stats_method)
+    if ("pairwise_family" %in% names(out)) out$pairwise_family <- pairwise_family_note(pairwise_method(), stats_run())
+    out
   })
 
   current_annotation <- reactive({
@@ -5903,7 +6892,8 @@ server <- function(input, output, session) {
     dat <- plot_data()
     sumdat <- current_summary()
     stats <- current_stats()
-    rep_counts <- dat %>%
+    # Counted at the unit of replication, not in plates.
+    rep_counts <- aggregate_biological_replicates(dat) %>%
       group_by(sample, concentration_label, time_min) %>%
       summarise(n_reps = n_distinct(replicate), .groups = "drop")
     max_label_chars <- max(nchar(as.character(levels(droplevels(dat$concentration_label)))), na.rm = TRUE)
@@ -5939,6 +6929,10 @@ server <- function(input, output, session) {
         paste0(lod$n_affected, " well(s) reported a count at or below zero and were EXCLUDED. ",
                "Excluding them biases a log-reduction towards the null; consider LOD substitution. ",
                "The affected wells are listed in the manifest and in lod_wells.csv.")
+      ),
+      if (lod$n_counted_below > 0) add_check(
+        "Counts below the limit of detection", FALSE, "",
+        below_lod_sentence(lod$n_counted_below, input$lod_value, input$lod_rule)
       ),
       add_check(
         "Replicate groups",
@@ -6049,9 +7043,12 @@ server <- function(input, output, session) {
       add_check(
         "Pairwise coverage on the figure",
         !(identical(active_comparison(), "sample") && n_distinct(dat$sample) > 2) &&
-          !(identical(active_comparison(), "time") && n_distinct(dat$time_min) > 2),
+          !(identical(active_comparison(), "time") && n_distinct(dat$time_min) > 2) &&
+          !identical(active_comparison(), "concentration_all"),
         "Every tested pair is annotated on the figure.",
-        "More pairs were tested than the figure annotates; only the first pair is starred. The caption says so and the full table is in the Statistics tab."
+        if (identical(active_comparison(), "concentration_all"))
+          "All treatment pairs were tested and none is marked on the figure. The caption says so and the full table is in the Statistics tab."
+        else "More pairs were tested than the figure annotates; only the first pair is starred. The caption says so and the full table is in the Statistics tab."
       ),
       add_check(
         "Legend placement",
@@ -6074,7 +7071,8 @@ server <- function(input, output, session) {
       input = input,
       bar_palette = bar_palette(),
       sample_palette = colour_registry()$samples,
-      time_palette = colour_registry()$times
+      time_palette = colour_registry()$times,
+      stats_run = stats_run()
     )
   })
 
@@ -6099,7 +7097,8 @@ server <- function(input, output, session) {
     { g <- current_grob(); if (inherits(g, "gtable")) { grid::grid.newpage(); grid::grid.draw(g) } else g },
     width = function() round(export_width() * PREVIEW_PPI),
     height = function() round(export_height() * PREVIEW_PPI),
-    res = PREVIEW_PPI
+    res = PREVIEW_PPI,
+    alt = reactive(figure_alt_text(input$plot_title, tryCatch(legend_text(), error = function(e) "")))
   )
 
   # --- Legend key ------------------------------------------------------------
@@ -6121,7 +7120,8 @@ server <- function(input, output, session) {
       dat = plot_data(), sumdat = current_summary(), ann = current_annotation(),
       plot_mode = input$plot_mode, y_mode = input$y_mode, error_type = input$error_type,
       input = input, bar_palette = bar_palette(), key_on_figure = TRUE,
-      sample_palette = colour_registry()$samples, time_palette = colour_registry()$times
+      sample_palette = colour_registry()$samples, time_palette = colour_registry()$times,
+      stats_run = stats_run()
     )
   })
 
@@ -6153,13 +7153,19 @@ server <- function(input, output, session) {
     invisible(res)
   }
 
+  # A closed sidebar section hides its outputs, and Shiny does not run a hidden
+  # output: without this the menus a figure is waiting for would never arrive.
+  for (id in c("layout_ui", "sheet_ui", "import_banner", "mapping_ui", "filter_ui", "control_ui", "axis_limit_ui",
+               "sample_colour_ui", "time_colour_ui", "bar_color_ui", "figure_size_readout", "paper_style_status")) {
+    outputOptions(output, id, suspendWhenHidden = FALSE)
+  }
+
   output$cleaned_table <- renderDT({
     datatable(cfu_data(), options = list(pageLength = 12, scrollX = TRUE))
   })
 
   output$summary_table <- renderDT({
-    d <- plot_data()
-    datatable(if (is_survival_frame(d)) summary_survival(d) else summary_cfu(d),
+    datatable(table_summary(plot_data()),
               options = list(pageLength = 12, scrollX = TRUE))
   })
 
@@ -6212,7 +7218,7 @@ server <- function(input, output, session) {
   output$omnibus_relationship <- renderUI({
     tagList(
       tags$strong("How this table relates to the Statistics tab: "),
-      pairwise_family_note(input$stats_method),
+      pairwise_family_note(pairwise_method(), stats_run()),
       tags$br(),
       sprintf("Unit of replication: %s.", replication_unit_label(plot_data()))
     )
@@ -6250,7 +7256,12 @@ server <- function(input, output, session) {
 
   add_plot_slide <- function(doc, plot_obj) {
     doc <- officer::add_slide(doc, layout = "Blank", master = "Office Theme")
-    if (isTRUE(input$ppt_editable) && requireNamespace("rvg", quietly = TRUE)) {
+    # At the export size and centred, so the slide has the proportions and the
+    # text size of every other export. Only a figure larger than the slide is
+    # scaled down, and then as an image, so its text shrinks with it.
+    place <- slide_placement(export_width(), export_height(), officer::slide_size(doc))
+    where <- officer::ph_location(left = place$left, top = place$top, width = place$width, height = place$height)
+    if (place$scale == 1 && isTRUE(input$ppt_editable) && requireNamespace("rvg", quietly = TRUE)) {
       # rvg::dml(ggobj=) only accepts a ggplot. A pinned panel is a gtable, so
       # it is drawn through the code path instead -- still editable vector art.
       vec <- if (inherits(plot_obj, "gtable")) {
@@ -6258,7 +7269,7 @@ server <- function(input, output, session) {
       } else {
         rvg::dml(ggobj = plot_obj)
       }
-      officer::ph_with(doc, vec, location = officer::ph_location_fullsize())
+      officer::ph_with(doc, vec, location = where)
     } else {
       tmp <- tempfile(fileext = ".png")
       # Raster fallback for the static slide: use the figure export DPI, not the
@@ -6271,7 +7282,7 @@ server <- function(input, output, session) {
         units = "in",
         dpi = export_dpi()
       )
-      officer::ph_with(doc, officer::external_img(tmp), location = officer::ph_location_fullsize())
+      officer::ph_with(doc, officer::external_img(tmp), location = where)
     }
   }
 
@@ -6300,7 +7311,8 @@ server <- function(input, output, session) {
         step = step,
         bar_palette = bar_palette(),
         sample_palette = colour_registry()$samples,
-        time_palette = colour_registry()$times
+        time_palette = colour_registry()$times,
+        stats_run = stats_run()
       ) +
         labs(caption = paste0("Reveal step ", step, " of ", total_steps))
       doc <- add_plot_slide(doc, step_plot)
@@ -6339,13 +7351,16 @@ server <- function(input, output, session) {
       max_variance_ratio = max_variance_ratio(current_assumptions()),
       plot_mode = input$plot_mode,
       active_comparison = active_comparison(),
+      statistics_run = stats_run() %||% "none requested",
       # CPS-1/CPS-2: a bundle has to say what n counted and what scale the
       # figure summarised on, or the numbers in it cannot be interpreted.
       replication = list(
         unit = replication_unit_label(filtered_data()),
         biological_replicate_column = column_mapping()$bio_replicate %||% NA_character_,
         rows_before_aggregation = nrow(filtered_data()),
-        units_after_aggregation = nrow(aggregate_biological_replicates(filtered_data()))
+        units_after_aggregation = nrow(aggregate_biological_replicates(filtered_data())),
+        bars_error_bars_and_tests_use = if (has_biological_replicates(filtered_data()))
+          "one value per biological replicate" else "every row (no biological replicate column)"
       ),
       limit_of_detection = {
         lod <- lod_report()
@@ -6406,6 +7421,9 @@ server <- function(input, output, session) {
     # script reads them from settings exactly as the app reads the registry.
     settings$sample_palette <- as.list(colour_registry()$samples)
     settings$time_palette <- as.list(colour_registry()$times)
+    # Which test ran and how an LOD well was set, so the caption says the same.
+    settings$stats_run <- stats_run()
+    settings$lod_rule <- input$lod_rule
     dat_csv <- csv_literal(plot_data())
     sum_csv <- csv_literal(current_summary())
     ann_csv <- csv_literal(current_annotation())
@@ -6474,6 +7492,8 @@ server <- function(input, output, session) {
       exported_function_source("is_emmeans_method"),
       exported_function_source("emmeans_adjust_for"),
       exported_function_source("stats_caption"),
+      exported_function_source("DEFAULT_SUBTITLE"),
+      exported_function_source("default_subtitle_for"),
       exported_function_source("make_cfu_plot"),
       exported_function_source("legend_key_grob"),
       exported_function_source("legend_colour_table"),
@@ -6569,7 +7589,7 @@ server <- function(input, output, session) {
         input = input,
         bar_palette = bar_palette(),
         sample_palette = colour_registry()$samples,
-        time_palette = colour_registry()$times
+        time_palette = colour_registry()$times, stats_run = stats_run()
       )
       if (panel_mode()) {
         showNotification(
@@ -6611,9 +7631,7 @@ server <- function(input, output, session) {
     filename = function() "cfu_plot_preset.json",
     content = function(file) {
       validate(need(requireNamespace("jsonlite", quietly = TRUE), "Package jsonlite is required for plot preset export."))
-      reg <- colour_registry()
-      writeLines(jsonlite::toJSON(plot_settings_payload(input, reg$samples, reg$times),
-                                  pretty = TRUE, auto_unbox = TRUE, null = "null"), file)
+      writeLines(jsonlite::toJSON(saved_settings_payload(), pretty = TRUE, auto_unbox = TRUE, null = "null"), file)
     }
   )
 
@@ -6637,8 +7655,7 @@ server <- function(input, output, session) {
 
   # Must mirror output$summary_table exactly: the button sits under the table.
   summary_for_export <- reactive({
-    d <- plot_data()
-    if (is_survival_frame(d)) summary_survival(d) else summary_cfu(d)
+    table_summary(plot_data())
   })
 
   output$download_summary <- downloadHandler(
@@ -6726,7 +7743,7 @@ server <- function(input, output, session) {
                   dat = plot_data(), sumdat = current_summary(), plot_mode = input$plot_mode,
                   y_mode = input$y_mode, error_type = input$error_type, input = input,
                   bar_palette = bar_palette(), sample_palette = colour_registry()$samples,
-                  time_palette = colour_registry()$times)
+                  time_palette = colour_registry()$times, stats_run = stats_run())
                 rendered <- gganimate::animate(
                   anim$plot, nframes = max(anim$steps, round(input$animation_duration * input$animation_fps)),
                   fps = input$animation_fps, width = export_width(), height = export_height(),
@@ -6779,7 +7796,7 @@ server <- function(input, output, session) {
         add("recreate_figure.R", "Standalone script that rebuilds this figure from embedded data.",
             function(f) writeLines(reproducible_script(), f))
         add("plot_preset.json", "Every plot setting, reloadable from the sidebar.",
-            function(f) writeLines(jsonlite::toJSON(plot_settings_payload(input), pretty = TRUE,
+            function(f) writeLines(jsonlite::toJSON(saved_settings_payload(), pretty = TRUE,
                                                     auto_unbox = TRUE, null = "null"), f))
         add("analysis_manifest.json", "What was loaded, what was filtered, and how the figure was made.",
             function(f) writeLines(jsonlite::toJSON(manifest_payload(), pretty = TRUE,
